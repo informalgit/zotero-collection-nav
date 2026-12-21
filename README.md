@@ -1,5 +1,7 @@
 # Zotero 分类导航栏
 
+[![Zotero Plugins grade](https://zoteroplugins.org/badge/zotero-collection-nav.svg)](https://zoteroplugins.org/p/zotero-collection-nav)
+
 在 Zotero 左侧收藏夹栏顶部显示当前分类的**完整层级路径**，解决深层嵌套后「不知道自己在哪一层、父分类是谁」的问题。
 
 ```
