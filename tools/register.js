@@ -9,6 +9,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 
 // 版本与插件 id 统一从 manifest.json 读，避免和打包结果不一致
 const manifest = JSON.parse(
@@ -17,9 +18,13 @@ const manifest = JSON.parse(
 const ADDON_ID = manifest.applications.zotero.id;
 const VERSION = manifest.version;
 
-const profileDir = process.argv[2] || 'C:\\Users\\NOND\\AppData\\Roaming\\Zotero\\Zotero\\Profiles\\zaagubbn.default';
+const profileDir = process.argv[2];
+if (!profileDir) {
+	console.error('用法: node tools/register.js <Zotero profile 目录>');
+	process.exit(1);
+}
 const extJson = path.join(profileDir, 'extensions.json');
-const xpiPath = path.join(profileDir, 'extensions', ADDON_ID + '.xpi');
+const xpiPath = path.resolve(profileDir, 'extensions', ADDON_ID + '.xpi');
 
 const raw = fs.readFileSync(extJson, 'utf8');
 let j;
@@ -44,11 +49,8 @@ if (!template) {
 }
 
 const now = Date.now();
-// 拼 rootURI：Windows 盘符路径需变成 file:///C:/...，POSIX 路径本身就是 /...
-const posixPath = xpiPath.replace(/\\/g, '/');
-const rootURI = posixPath.startsWith('/')
-	? 'jar:file://' + posixPath + '!/'
-	: 'jar:file:///' + posixPath + '!/';
+// 用 pathToFileURL 规范编码空格、中文及特殊字符，兼容 Windows 与 POSIX
+const rootURI = 'jar:' + pathToFileURL(xpiPath).href + '!/';
 
 const entry = Object.assign({}, template, {
 	id: ADDON_ID,

@@ -25,8 +25,11 @@
  */
 
 var ZCB = {
-	// win -> { bar, view, refresh, tree, onMouseOver }
+	// win -> { bar, view, refresh, tree, onMouseOver, notifierID }
 	_states: new Map(),
+	// win -> timeoutID（collectionsView 未就绪时的重试定时器）
+	_retryTimers: new Map(),
+	_stopped: false,
 };
 
 function install(data, reason) {}
@@ -34,7 +37,11 @@ function install(data, reason) {}
 function uninstall(data, reason) {}
 
 async function startup({ id, version, resourceURI, rootURI }, reason) {
+	ZCB._stopped = false;
 	await Zotero.initializationPromise;
+	if (ZCB._stopped) {
+		return;
+	}
 	// 注意：Zotero 的启动顺序是「先开主窗口 → 再启动插件」，
 	// 因此 onMainWindowLoad 钩子在这种启动路径下不会被触发（对所有插件都一样）。
 	// 这里主动去取主窗口并等待 collectionsView 就绪。
@@ -45,6 +52,9 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
  * 等待主窗口和收藏夹树就绪，然后注入面包屑。
  */
 ZCB.tryInit = async function (attempt = 0) {
+	if (ZCB._stopped) {
+		return false;
+	}
 	let win = null;
 	try {
 		win = Zotero.getMainWindow();
@@ -64,6 +74,9 @@ ZCB.tryInit = async function (attempt = 0) {
 		return false;
 	}
 	await Zotero.Promise.delay(500);
+	if (ZCB._stopped) {
+		return false;
+	}
 	return ZCB.tryInit(attempt + 1);
 };
 
@@ -84,6 +97,16 @@ async function onMainWindowUnload({ window }, reason) {
 }
 
 async function shutdown({ id, version, resourceURI, rootURI }, reason) {
+	ZCB._stopped = true;
+	for (const [win, timerID] of ZCB._retryTimers.entries()) {
+		try {
+			win?.clearTimeout?.(timerID);
+		}
+		catch (e) {
+			// ignore
+		}
+	}
+	ZCB._retryTimers.clear();
 	for (const win of Array.from(ZCB._states.keys())) {
 		ZCB.destroy(win);
 	}
@@ -106,24 +129,25 @@ ZCB.STYLE = `
 #zcb-breadcrumb {
 	flex: 0 0 auto;
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: 3px;
-	padding: 3px 8px;
+	gap: 2px 4px;
+	padding: 4px 8px;
 	font-size: 11px;
-	line-height: 16px;
-	white-space: nowrap;
-	overflow: hidden;
+	line-height: 15px;
 	color: var(--fill-secondary, #555);
+	box-sizing: border-box;
 }
 #zcb-breadcrumb .zcb-sep {
 	flex: 0 0 auto;
 	opacity: .55;
+	user-select: none;
 }
 #zcb-breadcrumb .zcb-crumb {
 	flex: 0 1 auto;
 	min-width: 0;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	max-width: 100%;
+	overflow-wrap: anywhere;
 }
 #zcb-breadcrumb a.zcb-crumb {
 	cursor: pointer;
@@ -147,7 +171,7 @@ ZCB.STYLE = `
 // ============================================================================
 
 ZCB.init = function (win) {
-	if (ZCB._states.has(win)) {
+	if (ZCB._stopped || ZCB._states.has(win)) {
 		return;
 	}
 	try {
@@ -175,7 +199,13 @@ ZCB.inject = function (win) {
 	// collectionsView 可能还没建好，稍后重试
 	const view = win.ZoteroPane?.collectionsView;
 	if (!view) {
-		win.setTimeout(() => ZCB.init(win), 300);
+		if (!ZCB._stopped && !ZCB._retryTimers.has(win)) {
+			const timerID = win.setTimeout(() => {
+				ZCB._retryTimers.delete(win);
+				ZCB.init(win);
+			}, 300);
+			ZCB._retryTimers.set(win, timerID);
+		}
 		return;
 	}
 
@@ -186,6 +216,9 @@ ZCB.inject = function (win) {
 		style.textContent = ZCB.STYLE;
 		(doc.head || doc.documentElement).appendChild(style);
 	}
+
+	// 防止残留同名面包屑节点导致双条
+	doc.getElementById('zcb-breadcrumb')?.remove();
 
 	// 面包屑容器：插在收藏夹树工具栏正下方、树容器正上方。
 	// 锚点做了多级兜底：万一将来 Zotero 改了元素 id，还能退回到直接插进 pane 顶部，
@@ -208,6 +241,18 @@ ZCB.inject = function (win) {
 
 	const refresh = () => ZCB.render(win, bar);
 	view.onSelect.addListener(refresh);
+
+	// 分类重命名 / 移动 / 删除时刷新面包屑
+	let notifierID = null;
+	if (Zotero.Notifier?.registerObserver) {
+		notifierID = Zotero.Notifier.registerObserver({
+			notify(event, type) {
+				if (type === 'collection' && (event === 'modify' || event === 'move' || event === 'delete' || event === 'trash')) {
+					refresh();
+				}
+			},
+		}, ['collection'], 'zotero-collection-nav');
+	}
 
 	// 悬停 tooltip：显示任意分类行的完整路径
 	const tree = doc.getElementById('zotero-collections-tree');
@@ -238,7 +283,7 @@ ZCB.inject = function (win) {
 	};
 	tree?.addEventListener('mouseover', onMouseOver);
 
-	ZCB._states.set(win, { bar, view, refresh, tree, onMouseOver });
+	ZCB._states.set(win, { bar, view, refresh, tree, onMouseOver, notifierID });
 	refresh();
 	Zotero.debug('[Collection Breadcrumb] injected, bar text = "' + bar.textContent + '"');
 
@@ -259,6 +304,9 @@ ZCB.destroy = function (win) {
 	try {
 		state.view?.onSelect?.removeListener(state.refresh);
 		state.tree?.removeEventListener('mouseover', state.onMouseOver);
+		if (state.notifierID && Zotero.Notifier?.unregisterObserver) {
+			Zotero.Notifier.unregisterObserver(state.notifierID);
+		}
 		state.bar?.remove();
 	}
 	catch (e) {
@@ -284,9 +332,11 @@ ZCB.destroy = function (win) {
  */
 ZCB.ancestorChain = function (collection) {
 	const chain = [];
+	const seen = new Set();
 	let current = collection;
-	// parentID 在顶层分类上为 false；用 while 而不是递归，避免深树爆栈
-	while (current) {
+	// parentID 在顶层分类上为 false；用 while 而不是递归，避免深树爆栈，并防环路死循环
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
 		chain.unshift(current);
 		current = current.parentID ? Zotero.Collections.get(current.parentID) : null;
 	}
@@ -359,8 +409,21 @@ ZCB.render = function (win, bar) {
 		selected = [];
 	}
 
-	// 选中的不是分类：可能是文库、已保存的搜索，或者什么都没有
+	// 选中的不是分类：可能是文库、已保存的搜索、回收站/重复条目/未分类等特殊节点，或者什么都没有
 	if (selected.length !== 1) {
+		const treeRows = win.ZoteroPane?.getCollectionTreeRows?.();
+		if (Array.isArray(treeRows) && treeRows.length === 1 && treeRows[0]) {
+			const row = treeRows[0];
+			const isLib = !!row.isLibrary?.();
+			const name = row.getName?.();
+			if (name) {
+				const el = ZCB.el(win, 'span', isLib ? 'zcb-crumb zcb-lib' : 'zcb-crumb zcb-current', name);
+				el.title = name;
+				bar.appendChild(el);
+				bar.style.display = '';
+				return;
+			}
+		}
 		const search = ZCB.selectedSearch(view);
 		if (search) {
 			const el = ZCB.el(win, 'span', 'zcb-crumb zcb-current', search.name);
@@ -388,9 +451,21 @@ ZCB.render = function (win, bar) {
 
 	bar.style.display = '';
 
-	// 文库段：个人库不显示，群组库保留
+	// 文库段：个人库不显示，群组库保留且支持点击跳转
 	if (ZCB.shouldShowLibrary(library)) {
-		const libEl = ZCB.el(win, 'span', 'zcb-crumb zcb-lib', library.name);
+		let libEl;
+		if (typeof view.selectLibrary === 'function') {
+			libEl = ZCB.el(win, 'a', 'zcb-crumb zcb-lib', library.name);
+			libEl.href = '#';
+			libEl.addEventListener('click', (event) => {
+				event.preventDefault();
+				event.stopPropagation();
+				view.selectLibrary(library.id);
+			});
+		}
+		else {
+			libEl = ZCB.el(win, 'span', 'zcb-crumb zcb-lib', library.name);
+		}
 		libEl.title = library.name;
 		bar.appendChild(libEl);
 		bar.appendChild(ZCB.el(win, 'span', 'zcb-sep', '›'));

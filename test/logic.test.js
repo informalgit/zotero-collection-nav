@@ -20,6 +20,8 @@ const collections = {
 	12: { id: 12, name: '能带结构', libraryID: 1, parentID: 11 },
 	13: { id: 13, name: '超导计算', libraryID: 1, parentID: 10 },
 	20: { id: 20, name: '顶刊精读', libraryID: 2, parentID: false },
+	91: { id: 91, name: '环A', libraryID: 1, parentID: 92 },
+	92: { id: 92, name: '环B', libraryID: 1, parentID: 91 },
 };
 
 const Zotero = {
@@ -58,6 +60,7 @@ const sandbox = {
 	Components: {},
 	console,
 	Map,
+	Set,
 	Array,
 	Promise,
 	setTimeout: () => {},
@@ -158,6 +161,54 @@ const win3 = {
 const bar3 = win3.document.createElement('div');
 ZCB.render(win3, bar3);
 check('无选中时隐藏', bar3.style.display, 'none');
+
+// 环路保护：父子成环不死循环
+check('ancestorChain 环路保护', ZCB.ancestorChain(collections[91]).map(c => c.id).join(','), '92,91');
+
+// 特殊节点（回收站）不误显示文库名
+const winTrash = {
+	document: makeDoc(),
+	ZoteroPane: {
+		collectionsView: { getSelectedCollections: () => [] },
+		getCollectionTreeRows: () => [{ isLibrary: () => false, getName: () => '回收站' }],
+		getSelectedLibraryIDs: () => [1],
+	},
+};
+const barTrash = winTrash.document.createElement('div');
+ZCB.render(winTrash, barTrash);
+check('回收站显示节点名而非文库名', barTrash.children.map(c => c.textContent).join('|'), '回收站');
+check('回收站样式为 current', barTrash.children[0].className, 'zcb-crumb zcb-current');
+
+// 群组库段支持点击跳转
+let jumpedLibId = null;
+const winGroupClick = {
+	document: makeDoc(),
+	ZoteroPane: {
+		collectionsView: {
+			getSelectedCollections: () => [collections[20]],
+			selectCollection: () => {},
+			selectLibrary: (id) => { jumpedLibId = id; },
+		},
+	},
+};
+const clickHandlers = [];
+const origCreate = winGroupClick.document.createElement;
+winGroupClick.document.createElement = (tag) => {
+	const el = origCreate(tag);
+	el.addEventListener = (ev, fn) => { if (ev === 'click') clickHandlers.push({ el, fn }); };
+	return el;
+};
+const barGroup = winGroupClick.document.createElement('div');
+ZCB.render(winGroupClick, barGroup);
+check('群组库段可点击', barGroup.children[0].tagName, 'A');
+clickHandlers[0].fn({ preventDefault() {}, stopPropagation() {} });
+check('群组库点击调用 selectLibrary', jumpedLibId, 2);
+
+// shutdown 后中止挂起初始化
+sandbox.ZCB._stopped = true;
+sandbox.ZCB.init(win);
+check('shutdown 后 init 不再注入', sandbox.ZCB._states.has(win), false);
+sandbox.ZCB._stopped = false;
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

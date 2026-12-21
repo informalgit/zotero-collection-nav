@@ -50,6 +50,10 @@ jobs:
 
       - name: 提交 update.json 回 main
         run: |
+          cp update.json /tmp/update.json
+          git fetch origin main
+          git checkout -B main origin/main
+          mv /tmp/update.json update.json
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add update.json
@@ -57,5 +61,5 @@ jobs:
             echo "update.json 无变化"
           else
             git commit -m "chore: update.json for v${{ steps.ver.outputs.version }}"
-            git push origin HEAD:main
+            git push origin main
           fi
