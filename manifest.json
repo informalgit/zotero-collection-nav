@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Zotero 分类导航栏",
-  "version": "1.0.1",
-  "description": "在左侧收藏夹栏顶部显示当前分类的完整层级路径，每一段可点击跳转；悬停任意分类可查看完整路径。",
+  "version": "1.0.2",
+  "description": "在左侧收藏夹栏顶部显示当前分类的完整层级路径，每一段可点击跳转；支持主文库视图与选中条目的前进/后退历史导航。",
   "author": "informalgit",
   "homepage_url": "https://github.com/informalgit/zotero-collection-nav",
   "icons": {

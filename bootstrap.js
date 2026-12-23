@@ -114,6 +114,8 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
 	try {
 		const win = Zotero.getMainWindow();
 		win?.document?.getElementById('zcb-breadcrumb')?.remove();
+		win?.document?.getElementById('zcb-history-nav')?.remove();
+		win?.document?.getElementById('zcb-nav-spacer')?.remove();
 		win?.document?.getElementById('zcb-style')?.remove();
 	}
 	catch (e) {
@@ -126,6 +128,59 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
 // ============================================================================
 
 ZCB.STYLE = `
+#zcb-history-nav {
+	flex: 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	margin: 0;
+}
+#zcb-history-nav .zcb-nav-sep {
+	width: 1px;
+	height: 16px;
+	margin: 0 4px;
+	background-color: var(--color-border, rgba(0, 0, 0, .14));
+	flex: 0 0 auto;
+}
+#zcb-history-nav .zcb-nav-btn {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	margin: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--fill-secondary, rgba(0, 0, 0, .58));
+	cursor: pointer;
+	box-sizing: border-box;
+	transition: background-color .1s ease, opacity .1s ease;
+}
+#zcb-history-nav .zcb-nav-btn:hover:not(:disabled) {
+	background-color: var(--fill-quinary, rgba(0, 0, 0, .06));
+}
+#zcb-history-nav .zcb-nav-btn:active:not(:disabled) {
+	background-color: var(--fill-quarternary, rgba(0, 0, 0, .12));
+}
+#zcb-history-nav .zcb-nav-btn:disabled {
+	opacity: .32;
+	cursor: default;
+}
+#zcb-history-nav .zcb-nav-btn svg {
+	width: 18px;
+	height: 18px;
+	display: block;
+	pointer-events: none;
+}
+#zcb-history-nav .zcb-nav-btn[data-dir="back"] svg {
+	transform: rotate(90deg);
+}
+#zcb-history-nav .zcb-nav-btn[data-dir="forward"] svg {
+	transform: rotate(-90deg);
+}
 #zcb-breadcrumb {
 	flex: 0 0 auto;
 	display: flex;
@@ -182,6 +237,8 @@ ZCB.init = function (win) {
 		// 注入到一半失败就把可能已经插进去的残留撤掉，保证界面干净
 		try {
 			win?.document?.getElementById('zcb-breadcrumb')?.remove();
+			win?.document?.getElementById('zcb-history-nav')?.remove();
+			win?.document?.getElementById('zcb-nav-spacer')?.remove();
 			win?.document?.getElementById('zcb-style')?.remove();
 		}
 		catch (_) {
@@ -217,10 +274,25 @@ ZCB.inject = function (win) {
 		(doc.head || doc.documentElement).appendChild(style);
 	}
 
-	// 防止残留同名面包屑节点导致双条
+	// 防止残留同名节点导致重复注入
 	doc.getElementById('zcb-breadcrumb')?.remove();
+	doc.getElementById('zcb-history-nav')?.remove();
+	doc.getElementById('zcb-nav-spacer')?.remove();
 
-	// 面包屑容器：插在收藏夹树工具栏正下方、树容器正上方。
+	// 历史导航按钮组：紧挨左侧收藏夹工具栏「新建分类」右侧（竖线分区）
+	const navUI = ZCB.createHistoryNav(win);
+	const collectionsToolbar = doc.getElementById('zotero-collections-toolbar');
+	if (collectionsToolbar && navUI) {
+		const nativeSpacer = collectionsToolbar.querySelector('spacer');
+		if (nativeSpacer) {
+			collectionsToolbar.insertBefore(navUI.container, nativeSpacer);
+		}
+		else {
+			collectionsToolbar.appendChild(navUI.container);
+		}
+	}
+
+	// 路径条容器：插在收藏夹树工具栏正下方、树容器正上方。
 	// 锚点做了多级兜底：万一将来 Zotero 改了元素 id，还能退回到直接插进 pane 顶部，
 	// 而不是整个功能静默失效。
 	const bar = doc.createElement('div');
@@ -239,20 +311,134 @@ ZCB.inject = function (win) {
 		}
 	}
 
-	const refresh = () => ZCB.render(win, bar);
-	view.onSelect.addListener(refresh);
+	const history = ZCB.createHistory({
+		maxEntries: ZCB.HISTORY_MAX,
+		onChange: () => ZCB.updateHistoryButtons(win, state),
+	});
 
-	// 分类重命名 / 移动 / 删除时刷新面包屑
+	const state = {
+		bar,
+		view,
+		itemsView: null,
+		itemsRetryTimer: null,
+		itemDebounceTimer: null,
+		refresh: null,
+		onItemSelect: null,
+		tree: null,
+		onMouseOver: null,
+		notifierID: null,
+		navUI,
+		history,
+		navigating: false,
+		navToken: 0,
+		releaseTimer: null,
+		lastBtnState: null,
+	};
+
+	const cancelItemDebounce = () => {
+		if (state.itemDebounceTimer != null) {
+			win.clearTimeout(state.itemDebounceTimer);
+			state.itemDebounceTimer = null;
+		}
+	};
+
+	const flushItemSelection = () => {
+		cancelItemDebounce();
+		if (state.navigating) {
+			return;
+		}
+		// 同分类条目变化跳过分类路径重算；全选或超大批量多选时直接跳过不生效
+		const snap = ZCB.captureSnapshot(win, { includeLabel: false });
+		if (!snap || snap.skippedSelection) {
+			return;
+		}
+		history.recordItemChange(snap);
+	};
+	state.flushItemSelection = flushItemSelection;
+	state.cancelItemDebounce = cancelItemDebounce;
+
+	const onCollectionSelect = () => {
+		ZCB.render(win, bar);
+		if (state.navigating) {
+			return;
+		}
+		// 切到新视图时丢弃尚未满防抖期的过渡条目定时器
+		cancelItemDebounce();
+		const snap = ZCB.captureSnapshot(win, { includeLabel: true });
+		if (snap) {
+			history.recordViewChange(snap);
+		}
+	};
+
+	// 热路径极致降载：长按方向键快速翻列表时只做 clearTimeout + setTimeout，
+	// 零 Zotero API 调用、零数组分配、零 DOM 写入；停手后再统一采样一次。
+	const onItemSelect = () => {
+		if (state.navigating) {
+			return;
+		}
+		if (state.itemDebounceTimer != null) {
+			win.clearTimeout(state.itemDebounceTimer);
+		}
+		state.itemDebounceTimer = win.setTimeout(flushItemSelection, ZCB.HISTORY_DEBOUNCE_MS);
+	};
+
+	state.refresh = onCollectionSelect;
+	state.onItemSelect = onItemSelect;
+
+	view.onSelect.addListener(onCollectionSelect);
+
+	// 绑定 itemsView.onSelect（若启动早期 itemsView 尚未就绪则短延迟重试）
+	const attachItemsView = (attempt = 0) => {
+		if (ZCB._stopped || !ZCB._states.has(win)) {
+			return;
+		}
+		const iv = win.ZoteroPane?.itemsView;
+		if (iv && iv.onSelect?.addListener) {
+			state.itemsView = iv;
+			iv.onSelect.addListener(onItemSelect);
+			// 若首次初始化时 itemsView 刚就绪且已有选中条目，补齐初始快照的 itemIDs
+			if (!state.navigating) {
+				const snap = ZCB.captureSnapshot(win, { includeLabel: false });
+				if (snap && !snap.skippedSelection && snap.itemIDs.length) {
+					history.recordItemChange(snap);
+				}
+			}
+			return;
+		}
+		if (attempt < 40) {
+			state.itemsRetryTimer = win.setTimeout(() => {
+				state.itemsRetryTimer = null;
+				attachItemsView(attempt + 1);
+			}, 250);
+		}
+	};
+
+	if (navUI) {
+		navUI.backBtn.addEventListener('click', (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			ZCB.navigateHistory(win, state, -1);
+		});
+		navUI.forwardBtn.addEventListener('click', (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			ZCB.navigateHistory(win, state, 1);
+		});
+	}
+
+	// 分类重命名 / 移动 / 删除时刷新路径条与按钮提示
 	let notifierID = null;
 	if (Zotero.Notifier?.registerObserver) {
 		notifierID = Zotero.Notifier.registerObserver({
 			notify(event, type) {
 				if (type === 'collection' && (event === 'modify' || event === 'move' || event === 'delete' || event === 'trash')) {
-					refresh();
+					ZCB.render(win, bar);
+					ZCB.updateHistoryButtons(win, state);
 				}
 			},
 		}, ['collection'], 'zotero-collection-nav');
 	}
+	state.notifierID = notifierID;
 
 	// 悬停 tooltip：显示任意分类行的完整路径
 	const tree = doc.getElementById('zotero-collections-tree');
@@ -282,9 +468,20 @@ ZCB.inject = function (win) {
 		}
 	};
 	tree?.addEventListener('mouseover', onMouseOver);
+	state.tree = tree;
+	state.onMouseOver = onMouseOver;
 
-	ZCB._states.set(win, { bar, view, refresh, tree, onMouseOver, notifierID });
-	refresh();
+	ZCB._states.set(win, state);
+
+	// 首次渲染并记录初始视图快照
+	ZCB.render(win, bar);
+	const initialSnap = ZCB.captureSnapshot(win);
+	if (initialSnap) {
+		history.recordViewChange(initialSnap);
+	}
+	ZCB.updateHistoryButtons(win, state);
+	attachItemsView();
+
 	Zotero.debug('[Collection Breadcrumb] injected, bar text = "' + bar.textContent + '"');
 
 	// 可选自检：把启动诊断写到日志文件（默认关闭）
@@ -292,7 +489,7 @@ ZCB.inject = function (win) {
 };
 
 /**
- * 清理：摘掉面包屑、注销监听、移除注入的样式。
+ * 清理：摘掉路径条、历史按钮、注销监听、移除注入的样式。
  * 停用插件（Zotero 调用 shutdown）或关闭窗口时都会走这里，
  * 保证界面完全回到没有这个插件的样子。
  */
@@ -302,12 +499,24 @@ ZCB.destroy = function (win) {
 		return;
 	}
 	try {
+		state.cancelItemDebounce?.();
+		state.history?.dispose?.();
+		if (state.itemsRetryTimer != null) {
+			win?.clearTimeout?.(state.itemsRetryTimer);
+			state.itemsRetryTimer = null;
+		}
+		if (state.releaseTimer != null) {
+			win?.clearTimeout?.(state.releaseTimer);
+			state.releaseTimer = null;
+		}
 		state.view?.onSelect?.removeListener(state.refresh);
+		state.itemsView?.onSelect?.removeListener(state.onItemSelect);
 		state.tree?.removeEventListener('mouseover', state.onMouseOver);
 		if (state.notifierID && Zotero.Notifier?.unregisterObserver) {
 			Zotero.Notifier.unregisterObserver(state.notifierID);
 		}
 		state.bar?.remove();
+		state.navUI?.container?.remove();
 	}
 	catch (e) {
 		// ignore
@@ -536,6 +745,676 @@ ZCB.el = function (win, tag, className, text) {
 		el.textContent = text;
 	}
 	return el;
+};
+
+// ============================================================================
+// 视图与条目浏览历史（前进 / 后退）
+// ============================================================================
+
+ZCB.HISTORY_MAX = 100;
+ZCB.HISTORY_MAX_ITEMS = 20;
+ZCB.HISTORY_DEBOUNCE_MS = 400;
+ZCB.HISTORY_RELEASE_MS = 160;
+ZCB.HTML_NS = 'http://www.w3.org/1999/xhtml';
+ZCB.SVG_NS = 'http://www.w3.org/2000/svg';
+
+ZCB.normalizeItemIDs = function (itemIDs) {
+	if (!Array.isArray(itemIDs) || !itemIDs.length) {
+		return [];
+	}
+	const out = [];
+	const seen = new Set();
+	for (const id of itemIDs) {
+		const n = Number(id);
+		if (Number.isFinite(n) && n > 0 && !seen.has(n)) {
+			seen.add(n);
+			out.push(n);
+		}
+	}
+	return out;
+};
+
+ZCB.sameItemIDs = function (a, b) {
+	if (a.length !== b.length) {
+		return false;
+	}
+	if (!a.length) {
+		return true;
+	}
+	if (a.length === 1) {
+		return a[0] === b[0];
+	}
+	const sa = a.slice().sort((x, y) => x - y);
+	const sb = b.slice().sort((x, y) => x - y);
+	for (let i = 0; i < sa.length; i++) {
+		if (sa[i] !== sb[i]) {
+			return false;
+		}
+	}
+	return true;
+};
+
+ZCB.sameHistoryEntry = function (a, b) {
+	if (!a || !b) {
+		return false;
+	}
+	return a.viewID === b.viewID && ZCB.sameItemIDs(a.itemIDs, b.itemIDs);
+};
+
+/**
+ * 纯历史栈状态机（无 DOM 依赖，便于离线单测）。
+ *
+ * 规则：
+ * 1. 跨视图/分类切换：立即压入新视图（重复同一视图不重复压栈）。
+ * 2. 新视图刚切入时若未选条目（itemIDs 为空），首次选中条目直接就地补全栈顶，
+ *    避免「按一次后退先取消选中、再按一次才切回旧分类」的割裂感。
+ * 3. 同视图内切换不同条目：由外层防抖（400ms，长按视作按一下）停手后调用，
+ *    与当前栈顶不同则截断前进栈并压入。
+ * 4. 同视图内清空选中（点击空白处）或全选/大批量多选：不压入历史，保留当前有效定位。
+ */
+ZCB.createHistory = function (opts = {}) {
+	const maxEntries = opts.maxEntries || ZCB.HISTORY_MAX;
+	const onChange = opts.onChange || (() => {});
+
+	const entries = [];
+	let index = -1;
+
+	function cloneEntry(snap) {
+		return {
+			viewID: String(snap.viewID),
+			label: snap.label || '',
+			itemIDs: ZCB.normalizeItemIDs(snap.itemIDs),
+		};
+	}
+
+	function pushEntry(entry) {
+		if (index >= 0 && ZCB.sameHistoryEntry(entries[index], entry)) {
+			// 相同位置只更新 label（例如分类改名后）
+			if (entry.label) {
+				entries[index].label = entry.label;
+			}
+			return false;
+		}
+		if (index < entries.length - 1) {
+			entries.splice(index + 1);
+		}
+		entries.push(entry);
+		if (entries.length > maxEntries) {
+			entries.shift();
+		}
+		index = entries.length - 1;
+		return true;
+	}
+
+	return {
+		recordViewChange(snap) {
+			if (!snap || !snap.viewID) {
+				return;
+			}
+			const next = cloneEntry(snap);
+			const cur = index >= 0 ? entries[index] : null;
+			// 仍在同一视图内（Zotero 偶尔会重复派发 collectionsView.onSelect）
+			if (cur && cur.viewID === next.viewID) {
+				if (next.label) {
+					cur.label = next.label;
+				}
+				if (!cur.itemIDs.length && next.itemIDs.length && !snap.skippedSelection) {
+					cur.itemIDs = next.itemIDs;
+					onChange();
+				}
+				return;
+			}
+			// 视图变化时如果刚好处于全选，记录视图但不记录那批全选 ID
+			if (snap.skippedSelection) {
+				next.itemIDs = [];
+			}
+			if (pushEntry(next)) {
+				onChange();
+			}
+		},
+
+		recordItemChange(snap) {
+			if (!snap || !snap.viewID || snap.skippedSelection) {
+				return;
+			}
+			const next = cloneEntry(snap);
+			if (index < 0) {
+				if (pushEntry(next)) {
+					onChange();
+				}
+				return;
+			}
+			const cur = entries[index];
+			if (cur.viewID !== next.viewID) {
+				this.recordViewChange(next);
+				return;
+			}
+			// 清空选中时不压入空历史
+			if (!next.itemIDs.length) {
+				return;
+			}
+			// 刚切入新视图且栈顶还没有选中条目：直接就地补全，不制造多余的空选中记录
+			if (!cur.itemIDs.length) {
+				cur.itemIDs = next.itemIDs;
+				if (next.label) {
+					cur.label = next.label;
+				}
+				onChange();
+				return;
+			}
+			// 与当前栈顶相同则跳过
+			if (ZCB.sameHistoryEntry(cur, next)) {
+				return;
+			}
+			// 保留当前视图的 label（条目变化时不再重算分类路径）
+			if (!next.label && cur.label) {
+				next.label = cur.label;
+			}
+			if (pushEntry(next)) {
+				onChange();
+			}
+		},
+
+		canGoBack() {
+			return index > 0;
+		},
+
+		canGoForward() {
+			return index >= 0 && index < entries.length - 1;
+		},
+
+		peek(delta) {
+			if (delta === -1) {
+				return index > 0 ? entries[index - 1] : null;
+			}
+			if (delta === 1) {
+				return index >= 0 && index < entries.length - 1 ? entries[index + 1] : null;
+			}
+			return null;
+		},
+
+		step(delta) {
+			if (delta !== -1 && delta !== 1) {
+				return null;
+			}
+			const nextIndex = index + delta;
+			if (nextIndex < 0 || nextIndex >= entries.length) {
+				return null;
+			}
+			index = nextIndex;
+			onChange();
+			return entries[index];
+		},
+
+		removeFailed(badIndex, delta) {
+			if (badIndex < 0 || badIndex >= entries.length) {
+				return;
+			}
+			entries.splice(badIndex, 1);
+			if (entries.length === 0) {
+				index = -1;
+			}
+			else if (delta === 1) {
+				// 前进失败：退回出发位（badIndex - 1），下轮 step(1) 会精准尝试原 badIndex + 1
+				index = Math.max(0, badIndex - 1);
+			}
+			else {
+				// 后退失败：回到出发位（删掉 badIndex 后出发位前移到 badIndex），下轮 step(-1) 尝试 badIndex - 1
+				index = Math.min(badIndex, entries.length - 1);
+			}
+			onChange();
+		},
+
+		currentIndex() {
+			return index;
+		},
+
+		current() {
+			return index >= 0 ? entries[index] : null;
+		},
+
+		size() {
+			return entries.length;
+		},
+
+		snapshot() {
+			return {
+				index,
+				entries: entries.map(e => ({ viewID: e.viewID, label: e.label, itemIDs: e.itemIDs.slice() })),
+			};
+		},
+
+		dispose() {},
+	};
+};
+
+/**
+ * O(1) 守门读取当前选中条目 ID：
+ * - 未选中：不调用 getSelectedItems，直接返回空数组。
+ * - 全选（rowCount > 1 且 selection.count >= rowCount）或大批量多选（> HISTORY_MAX_ITEMS）：
+ *   直接返回 skipped: true，绝不遍历大列表也不生效。
+ */
+ZCB.readSelectedItemIDs = function (itemsView) {
+	if (!itemsView) {
+		return { itemIDs: [], skipped: false };
+	}
+	try {
+		const selCount = itemsView.selection && typeof itemsView.selection.count === 'number'
+			? itemsView.selection.count
+			: null;
+		const rowCount = typeof itemsView.rowCount === 'number'
+			? itemsView.rowCount
+			: null;
+
+		if (selCount !== null) {
+			if (selCount === 0) {
+				return { itemIDs: [], skipped: false };
+			}
+			if ((rowCount !== null && rowCount > 1 && selCount >= rowCount) || selCount > ZCB.HISTORY_MAX_ITEMS) {
+				return { itemIDs: [], skipped: true };
+			}
+		}
+
+		if (typeof itemsView.getSelectedItems !== 'function') {
+			return { itemIDs: [], skipped: false };
+		}
+		const raw = itemsView.getSelectedItems(true);
+		if (!Array.isArray(raw) || !raw.length) {
+			return { itemIDs: [], skipped: false };
+		}
+		if ((rowCount !== null && rowCount > 1 && raw.length >= rowCount) || raw.length > ZCB.HISTORY_MAX_ITEMS) {
+			return { itemIDs: [], skipped: true };
+		}
+		return { itemIDs: ZCB.normalizeItemIDs(raw), skipped: false };
+	}
+	catch (e) {
+		return { itemIDs: [], skipped: false };
+	}
+};
+
+/**
+ * 采集当前主文库的左侧视图节点 ID 与中间列表选中条目 ID。
+ * opts.includeLabel = false 时跳过分类祖先路径回溯（供高频条目选择路径复用）。
+ */
+ZCB.captureSnapshot = function (win, opts = {}) {
+	const includeLabel = opts.includeLabel !== false;
+	const zp = win?.ZoteroPane;
+	if (!zp || !zp.collectionsView) {
+		return null;
+	}
+	let rows = null;
+	try {
+		rows = zp.getCollectionTreeRows?.();
+	}
+	catch (e) {
+		rows = null;
+	}
+	const row = Array.isArray(rows) && rows.length ? rows[0] : null;
+	let viewID = row?.id || null;
+	let label = '';
+
+	if (row) {
+		if (includeLabel) {
+			if (row.isCollection?.() && row.ref) {
+				label = ZCB.pathString(row.ref);
+			}
+			else {
+				label = row.getName?.() || '';
+			}
+		}
+	}
+	else {
+		// 兼容旧版或极简 mock：退回 getSelectedCollections / getSelectedSearches / getSelectedLibraryIDs
+		try {
+			const cols = zp.collectionsView.getSelectedCollections?.() || [];
+			if (cols.length === 1 && cols[0]) {
+				viewID = 'C' + cols[0].id;
+				if (includeLabel) {
+					label = ZCB.pathString(cols[0]);
+				}
+			}
+		}
+		catch (e) {
+			// ignore
+		}
+		if (!viewID) {
+			const search = ZCB.selectedSearch(zp.collectionsView);
+			if (search) {
+				viewID = 'S' + search.id;
+				if (includeLabel) {
+					label = search.name || '';
+				}
+			}
+		}
+		if (!viewID) {
+			const lib = ZCB.selectedLibrary(win, zp.collectionsView);
+			if (lib) {
+				viewID = 'L' + lib.id;
+				if (includeLabel) {
+					label = lib.name || '';
+				}
+			}
+		}
+	}
+
+	if (!viewID) {
+		return null;
+	}
+
+	const sel = ZCB.readSelectedItemIDs(zp.itemsView);
+	return {
+		viewID: String(viewID),
+		label,
+		itemIDs: sel.itemIDs,
+		skippedSelection: sel.skipped,
+	};
+};
+
+/**
+ * 组装按钮 tooltip 文案（动态查最新分类名与首个选中条目标题）。
+ */
+ZCB.formatHistoryTooltip = function (prefix, entry) {
+	if (!entry) {
+		return prefix;
+	}
+	let viewLabel = entry.label || '';
+	try {
+		if (entry.viewID && entry.viewID[0] === 'C') {
+			const col = Zotero.Collections.get(Number(entry.viewID.slice(1)));
+			if (col) {
+				viewLabel = ZCB.pathString(col);
+			}
+		}
+		else if (entry.viewID && entry.viewID[0] === 'L') {
+			const lib = Zotero.Libraries.get(Number(entry.viewID.slice(1)));
+			if (lib && lib.name) {
+				viewLabel = lib.name;
+			}
+		}
+	}
+	catch (e) {
+		// ignore
+	}
+
+	let itemTitle = '';
+	if (entry.itemIDs && entry.itemIDs.length && Zotero.Items?.get) {
+		try {
+			const item = Zotero.Items.get(entry.itemIDs[0]);
+			const raw = item?.getField?.('title') || item?.getDisplayTitle?.() || '';
+			if (raw) {
+				itemTitle = raw.length > 32 ? raw.slice(0, 32) + '…' : raw;
+			}
+		}
+		catch (e) {
+			// ignore
+		}
+	}
+
+	if (viewLabel && itemTitle) {
+		return `${prefix}：${viewLabel} · ${itemTitle}`;
+	}
+	if (viewLabel) {
+		return `${prefix}：${viewLabel}`;
+	}
+	if (itemTitle) {
+		return `${prefix}：${itemTitle}`;
+	}
+	return prefix;
+};
+
+ZCB.createNavIcon = function (doc) {
+	const createSvgEl = (tag) => (doc.createElementNS ? doc.createElementNS(ZCB.SVG_NS, tag) : doc.createElement(tag));
+	const svg = createSvgEl('svg');
+	svg.setAttribute('viewBox', '0 0 20 20');
+	svg.setAttribute('width', '18');
+	svg.setAttribute('height', '18');
+	svg.setAttribute('fill', 'none');
+	svg.setAttribute('aria-hidden', 'true');
+
+	// 复用 Zotero 20px 官方 chevron 折线路径（1.25px 细线，视觉与左右原生图标一致）
+	const path = createSvgEl('path');
+	path.setAttribute('d', 'M17.1161 6L18 6.88389L10 14.8839L2 6.88388L2.88388 6L10 13.1161L17.1161 6Z');
+	path.setAttribute('fill', 'currentColor');
+	svg.appendChild(path);
+	return svg;
+};
+
+ZCB.createHistoryNav = function (win) {
+	const doc = win.document;
+	const createHtmlEl = (tag) => (doc.createElementNS ? doc.createElementNS(ZCB.HTML_NS, tag) : doc.createElement(tag));
+
+	const container = createHtmlEl('div');
+	container.id = 'zcb-history-nav';
+	container.setAttribute('role', 'group');
+	container.setAttribute('aria-label', '视图浏览历史');
+
+	const sep = createHtmlEl('div');
+	sep.className = 'zcb-nav-sep';
+	sep.setAttribute('aria-hidden', 'true');
+
+	const makeBtn = (id, dir, label) => {
+		const btn = createHtmlEl('button');
+		btn.id = id;
+		btn.type = 'button';
+		btn.className = 'zcb-nav-btn';
+		btn.disabled = true;
+		btn.title = label;
+		btn.setAttribute('data-dir', dir);
+		btn.setAttribute('aria-label', label);
+		btn.setAttribute('tabindex', '-1');
+		// 阻止 mousedown 夺走条目列表焦点，避免影响键盘导航或空格预览
+		btn.addEventListener('mousedown', (event) => {
+			event.preventDefault();
+		});
+		btn.appendChild(ZCB.createNavIcon(doc));
+		return btn;
+	};
+
+	const backBtn = makeBtn('zcb-btn-back', 'back', '后退');
+	const forwardBtn = makeBtn('zcb-btn-forward', 'forward', '前进');
+
+	container.appendChild(sep);
+	container.appendChild(backBtn);
+	container.appendChild(forwardBtn);
+
+	return { container, sep, backBtn, forwardBtn };
+};
+
+ZCB.updateHistoryButtons = function (win, state) {
+	const navUI = state?.navUI;
+	const history = state?.history;
+	if (!navUI || !history) {
+		return;
+	}
+	const canBack = history.canGoBack();
+	const canForward = history.canGoForward();
+	const backDisabled = !canBack;
+	const fwdDisabled = !canForward;
+	const backTitle = canBack ? ZCB.formatHistoryTooltip('后退', history.peek(-1)) : '后退';
+	const fwdTitle = canForward ? ZCB.formatHistoryTooltip('前进', history.peek(1)) : '前进';
+
+	const prev = state.lastBtnState;
+	if (
+		prev &&
+		prev.backDisabled === backDisabled &&
+		prev.fwdDisabled === fwdDisabled &&
+		prev.backTitle === backTitle &&
+		prev.fwdTitle === fwdTitle
+	) {
+		return;
+	}
+	state.lastBtnState = { backDisabled, fwdDisabled, backTitle, fwdTitle };
+
+	if (!prev || prev.backDisabled !== backDisabled) {
+		navUI.backBtn.disabled = backDisabled;
+	}
+	if (!prev || prev.fwdDisabled !== fwdDisabled) {
+		navUI.forwardBtn.disabled = fwdDisabled;
+	}
+	if (!prev || prev.backTitle !== backTitle) {
+		navUI.backBtn.title = backTitle;
+	}
+	if (!prev || prev.fwdTitle !== fwdTitle) {
+		navUI.forwardBtn.title = fwdTitle;
+	}
+};
+
+/**
+ * 切到指定历史视图节点。优先使用 Zotero 7~10 统一的 selectByID，
+ * 并在极少数缺少 selectByID 的环境下按前缀回退。
+ */
+ZCB.selectViewByID = async function (collectionsView, viewID) {
+	if (!collectionsView || !viewID) {
+		return false;
+	}
+	if (typeof collectionsView.selectByID === 'function') {
+		const ok = await collectionsView.selectByID(viewID, true);
+		return ok !== false;
+	}
+	const prefix = viewID[0];
+	const numID = Number(viewID.slice(1));
+	if (prefix === 'C' && typeof collectionsView.selectCollection === 'function') {
+		await collectionsView.selectCollection(numID);
+		return true;
+	}
+	if (prefix === 'L' && typeof collectionsView.selectLibrary === 'function') {
+		await collectionsView.selectLibrary(numID);
+		return true;
+	}
+	if (prefix === 'S' && typeof collectionsView.selectSearch === 'function') {
+		await collectionsView.selectSearch(numID);
+		return true;
+	}
+	if (prefix === 'T' && typeof collectionsView.selectTrash === 'function') {
+		await collectionsView.selectTrash(numID);
+		return true;
+	}
+	return false;
+};
+
+/**
+ * 执行一次后退（delta = -1）或前进（delta = 1）。
+ * 若目标分类/搜索已被删除，自动跳过并尝试该方向的下一条有效历史。
+ */
+ZCB.navigateHistory = async function (win, state, delta) {
+	if (!state || !state.history) {
+		return false;
+	}
+	const zp = win.ZoteroPane;
+	const collectionsView = zp?.collectionsView;
+	if (!collectionsView) {
+		return false;
+	}
+
+	// 若当前视图刚选中了新条目但防抖定时器还未到期，点后退前先同步落栈，确保能退回上一篇
+	if (delta === -1 && state.itemDebounceTimer != null) {
+		state.flushItemSelection?.();
+	}
+	else {
+		state.cancelItemDebounce?.();
+	}
+
+	const history = state.history;
+	const startIndex = history.currentIndex();
+	const token = ++state.navToken;
+	state.navigating = true;
+	if (state.releaseTimer != null) {
+		win.clearTimeout?.(state.releaseTimer);
+		state.releaseTimer = null;
+	}
+
+	let navigated = false;
+	try {
+		while (true) {
+			const target = history.step(delta);
+			if (!target) {
+				break;
+			}
+			const currentSnap = ZCB.captureSnapshot(win, { includeLabel: false });
+			const sameView = currentSnap && currentSnap.viewID === target.viewID;
+
+			let viewOK = true;
+			if (!sameView) {
+				try {
+					viewOK = await ZCB.selectViewByID(collectionsView, target.viewID);
+				}
+				catch (e) {
+					viewOK = false;
+				}
+			}
+			if (token !== state.navToken) {
+				return false;
+			}
+			if (!viewOK) {
+				// 分类/搜索已被删除：移出失效记录并恢复出发指针，继续向同方向尝试下一条
+				const badIndex = history.currentIndex();
+				history.removeFailed(badIndex, delta);
+				continue;
+			}
+
+			// 视图就绪后恢复条目选中（noRecurse=true：若条目已移出该分类，不强行清空搜索或跳出当前分类）
+			const itemsView = zp.itemsView;
+			if (itemsView) {
+				if (!sameView && typeof itemsView.waitForLoad === 'function') {
+					try {
+						await itemsView.waitForLoad();
+					}
+					catch (e) {
+						// ignore
+					}
+				}
+				if (token !== state.navToken) {
+					return false;
+				}
+				if (target.itemIDs.length && typeof itemsView.selectItems === 'function') {
+					try {
+						await itemsView.selectItems(target.itemIDs, true);
+					}
+					catch (e) {
+						// ignore
+					}
+				}
+				else if (!target.itemIDs.length && sameView && itemsView.selection?.clearSelection) {
+					try {
+						itemsView.selection.clearSelection();
+					}
+					catch (e) {
+						// ignore
+					}
+				}
+			}
+
+			ZCB.render(win, state.bar);
+			navigated = true;
+			break;
+		}
+	}
+	catch (e) {
+		Zotero.logError(e);
+	}
+	finally {
+		// 等待 Zotero 异步补发的 onSelect 事件消化完后再解除 navigating 锁
+		if (token === state.navToken) {
+			const release = () => {
+				if (token === state.navToken) {
+					state.navigating = false;
+					state.releaseTimer = null;
+					ZCB.updateHistoryButtons(win, state);
+				}
+			};
+			if (typeof win.setTimeout === 'function' && ZCB.HISTORY_RELEASE_MS > 0) {
+				state.releaseTimer = win.setTimeout(release, ZCB.HISTORY_RELEASE_MS);
+			}
+			else {
+				release();
+			}
+		}
+		if (!navigated && startIndex >= 0) {
+			ZCB.updateHistoryButtons(win, state);
+		}
+	}
+
+	return navigated;
 };
 
 // ============================================================================
