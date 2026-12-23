@@ -4,9 +4,7 @@
 
 在 Zotero 左侧收藏夹栏顶部显示当前分类的**完整层级路径**，解决深层嵌套后「不知道自己在哪一层、父分类是谁」的问题。
 
-```
-🎓Career › A › A1
-```
+![Zotero 分类导航栏效果预览](assets/preview.png)
 
 兼容 Zotero 7 – 10（Windows / macOS）。
 
