@@ -27,6 +27,7 @@
 var ZCB = {
 	// win -> { bar, view, refresh, tree, onMouseOver, notifierID }
 	_states: new Map(),
+	_breadcrumbStates: new WeakMap(),
 	// win -> timeoutID（collectionsView 未就绪时的重试定时器）
 	_retryTimers: new Map(),
 	_stopped: false,
@@ -113,7 +114,8 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
 	// 兜底：即使状态表里没有记录（注入中途失败过），也把残留元素清干净
 	try {
 		const win = Zotero.getMainWindow();
-		win?.document?.getElementById('zcb-breadcrumb')?.remove();
+		ZCB.destroyBreadcrumb(win, win?.document?.getElementById('zcb-breadcrumb'));
+		win?.document?.getElementById('zcb-breadcrumb-popups')?.remove();
 		win?.document?.getElementById('zcb-history-nav')?.remove();
 		win?.document?.getElementById('zcb-nav-spacer')?.remove();
 		win?.document?.getElementById('zcb-style')?.remove();
@@ -184,40 +186,87 @@ ZCB.STYLE = `
 #zcb-breadcrumb {
 	flex: 0 0 auto;
 	display: flex;
-	flex-wrap: wrap;
+	flex-wrap: nowrap;
+	align-self: stretch;
 	align-items: center;
-	gap: 2px 4px;
-	padding: 4px 8px;
-	font-size: 11px;
-	line-height: 15px;
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
+	height: 30px;
+	min-height: 30px;
+	max-height: 30px;
+	padding: 0 8px;
+	margin: 0;
+	border-bottom: 1px solid var(--color-border, rgba(128, 128, 128, .2));
+	font-size: 12px;
+	font-weight: 400;
+	line-height: 20px;
 	color: var(--fill-secondary, #555);
 	box-sizing: border-box;
+	overflow: hidden;
+	white-space: nowrap;
 }
 #zcb-breadcrumb .zcb-sep {
-	flex: 0 0 auto;
+	flex: 0 0 13px;
+	width: 13px;
+	text-align: center;
 	opacity: .55;
 	user-select: none;
 }
+#zcb-breadcrumb .zcb-sep.zcb-gap {
+	flex-basis: 25px;
+	width: 25px;
+	font-size: 11px;
+}
 #zcb-breadcrumb .zcb-crumb {
-	flex: 0 1 auto;
+	flex: 0 0 auto;
 	min-width: 0;
-	max-width: 100%;
-	overflow-wrap: anywhere;
+	white-space: nowrap;
+	border-radius: 3px;
 }
 #zcb-breadcrumb a.zcb-crumb {
+	color: var(--accent-blue, #376fa8);
 	cursor: pointer;
 	text-decoration: none;
 }
 #zcb-breadcrumb a.zcb-crumb:hover {
-	color: var(--accent-blue, #2e5fa3);
-	text-decoration: underline;
+	background-color: var(--fill-quinary, rgba(128, 128, 128, .12));
 }
-#zcb-breadcrumb .zcb-lib {
+#zcb-breadcrumb .zcb-lib,
+#zcb-breadcrumb .zcb-current {
 	font-weight: 600;
 }
 #zcb-breadcrumb .zcb-current {
-	font-weight: 600;
 	color: var(--fill-primary, #000);
+}
+#zcb-breadcrumb .zcb-overflow {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 24px;
+	width: 24px;
+	height: 22px;
+	margin: 0 3px 0 0;
+	padding: 0;
+	border: none;
+	border-radius: 4px;
+	box-sizing: border-box;
+	background: var(--fill-quinary, rgba(128, 128, 128, .12));
+	color: var(--fill-secondary, #555);
+	font: inherit;
+	font-size: 16px;
+	font-weight: 600;
+	cursor: pointer;
+}
+#zcb-breadcrumb .zcb-overflow:hover,
+#zcb-breadcrumb .zcb-overflow[aria-expanded="true"] {
+	background: var(--fill-quarternary, rgba(128, 128, 128, .24));
+}
+#zcb-breadcrumb a:focus-visible,
+#zcb-breadcrumb button:focus-visible {
+	outline: 1px solid var(--accent-blue, #376fa8);
+	outline-offset: -1px;
 }
 `;
 
@@ -236,7 +285,8 @@ ZCB.init = function (win) {
 		Zotero.logError(e);
 		// 注入到一半失败就把可能已经插进去的残留撤掉，保证界面干净
 		try {
-			win?.document?.getElementById('zcb-breadcrumb')?.remove();
+			ZCB.destroyBreadcrumb(win, win?.document?.getElementById('zcb-breadcrumb'));
+			win?.document?.getElementById('zcb-breadcrumb-popups')?.remove();
 			win?.document?.getElementById('zcb-history-nav')?.remove();
 			win?.document?.getElementById('zcb-nav-spacer')?.remove();
 			win?.document?.getElementById('zcb-style')?.remove();
@@ -275,7 +325,8 @@ ZCB.inject = function (win) {
 	}
 
 	// 防止残留同名节点导致重复注入
-	doc.getElementById('zcb-breadcrumb')?.remove();
+	ZCB.destroyBreadcrumb(win, doc.getElementById('zcb-breadcrumb'));
+	doc.getElementById('zcb-breadcrumb-popups')?.remove();
 	doc.getElementById('zcb-history-nav')?.remove();
 	doc.getElementById('zcb-nav-spacer')?.remove();
 
@@ -499,6 +550,12 @@ ZCB.destroy = function (win) {
 		return;
 	}
 	try {
+		ZCB.destroyBreadcrumb(win, state.bar);
+	}
+	catch (e) {
+		// ignore
+	}
+	try {
 		state.cancelItemDebounce?.();
 		state.history?.dispose?.();
 		if (state.itemsRetryTimer != null) {
@@ -515,7 +572,6 @@ ZCB.destroy = function (win) {
 		if (state.notifierID && Zotero.Notifier?.unregisterObserver) {
 			Zotero.Notifier.unregisterObserver(state.notifierID);
 		}
-		state.bar?.remove();
 		state.navUI?.container?.remove();
 	}
 	catch (e) {
@@ -603,13 +659,276 @@ ZCB.shouldShowLibrary = function (library) {
 // 渲染
 // ============================================================================
 
-ZCB.render = function (win, bar) {
-	const view = win.ZoteroPane?.collectionsView;
-	if (!view) {
+// 路径布局与 Zotero 数据/DOM 分离，便于离线测试。宽度与上方 CSS 一致。
+ZCB.BREADCRUMB_METRICS = { padding: 16, separator: 13, gap: 25, overflow: 27 };
+
+ZCB.graphemes = function (text) {
+	if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+		return Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), x => x.segment);
+	}
+	return Array.from(text);
+};
+
+// 只省略名称的前部：尽量多保留末尾字符，不截断 Unicode 字素。
+ZCB.suffixLabel = function (name, limit, measure) {
+	if (measure(name) <= limit) return name;
+	if (measure('…') > limit) return '';
+	const chars = ZCB.graphemes(name);
+	let lo = 0, hi = chars.length;
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		if (measure('…' + chars.slice(-mid).join('')) <= limit) lo = mid;
+		else hi = mid - 1;
+	}
+	return lo ? '…' + chars.slice(-lo).join('') : '…';
+};
+
+/**
+ * 完整路径能放下时不显示溢出按钮。否则优先完整保留最外层和当前分类，
+ * 从当前分类向外展开父级；最后一个放不下的父级使用剩余宽度显示名称尾部。
+ * 极窄时优先保证当前分类仍可辨认，并将所有不完整段放入溢出菜单。
+ */
+ZCB.fitBreadcrumb = function (segments, width, measure) {
+	const m = ZCB.BREADCRUMB_METRICS;
+	const last = segments.length - 1;
+	const make = (i, text = segments[i].name) => ({ i, text });
+	const all = segments.map((s, i) => make(i));
+	const size = (i, text) => measure(text, segments[i]);
+	const cost = entries => entries.reduce((total, entry, j) =>
+		total + size(entry.i, entry.text)
+		+ (j ? (entry.i - entries[j - 1].i > 1 ? m.gap : m.separator) : 0), 0);
+	if (!segments.length || cost(all) <= width) {
+		return { visible: all, hidden: [] };
+	}
+	const limit = Math.max(0, width - m.overflow);
+	const abbreviated = (i, room) => ZCB.suffixLabel(segments[i].name, room, text => size(i, text));
+	let visible = [];
+	const current = segments[last].name;
+	if (last === 0) {
+		const part = abbreviated(last, limit);
+		if (part) visible.push(make(last, part));
+	}
+	else {
+		const gap = last > 1 ? m.gap : m.separator;
+		const rootWidth = size(0, segments[0].name);
+		const minCurrent = Math.min(size(last, current),
+			size(last, '…' + ZCB.graphemes(current).slice(-3).join('')));
+		if (rootWidth + gap + minCurrent <= limit) {
+			visible = [make(0), make(last, abbreviated(last, limit - rootWidth - gap))];
+		}
+		else {
+			const part = abbreviated(last, limit);
+			if (part) visible = [make(last, part)];
+			const rootPart = abbreviated(0, limit - cost(visible) - gap);
+			if (visible.length && rootPart && rootPart !== '…') {
+				visible.unshift(make(0, rootPart));
+			}
+		}
+		if (visible.length && visible[visible.length - 1].text === current) {
+			// 保证后缀路径的连续性；最外层与后缀之间如有缺失，使用 ›…›。
+			const stop = visible[0].i === 0 ? 1 : 0;
+			for (let i = last - 1; i >= stop; i--) {
+				const candidate = [...visible, make(i)].sort((a, b) => a.i - b.i);
+				const fullCost = cost(candidate);
+				if (fullCost <= limit) {
+					visible = candidate;
+					continue;
+				}
+				const part = abbreviated(i, limit - fullCost + size(i, segments[i].name));
+				if (part && part !== '…') {
+					const partial = [...visible, make(i, part)].sort((a, b) => a.i - b.i);
+					if (cost(partial) <= limit) visible = partial;
+				}
+				break;
+			}
+		}
+	}
+	const shown = new Map(visible.map(s => [s.i, s.text]));
+	const hidden = segments.map((s, i) => i).filter(i => shown.get(i) !== segments[i].name);
+	return { visible, hidden };
+};
+
+/**
+ * 每个主窗口一个布局状态；拖动侧栏只重新排版缓存的路径，不访问 Zotero 数据，
+ * 也不触发集合历史记录。实际文字宽度采用当前字体的 Canvas 测量。
+ */
+ZCB.breadcrumbState = function (win, bar) {
+	let state = ZCB._breadcrumbStates.get(bar);
+	if (state) return state;
+	state = { segments: [], width: null, popupSet: null, popup: null, trigger: null };
+	ZCB._breadcrumbStates.set(bar, state);
+	try {
+		const canvas = win.document.createElementNS?.('http://www.w3.org/1999/xhtml', 'canvas')
+			|| win.document.createElement('canvas');
+		state.context = canvas.getContext?.('2d');
+	}
+	catch (e) {
+		// 特殊窗口不可用时使用保守的备用测量。
+	}
+	state.resize = () => {
+		if (ZCB._breadcrumbStates.get(bar) === state && state.width !== bar.clientWidth) {
+			ZCB.layoutBreadcrumb(win, bar, state);
+		}
+	};
+	if (typeof win.ResizeObserver === 'function') {
+		state.observer = new win.ResizeObserver(state.resize);
+		state.observer.observe(bar);
+	}
+	else {
+		win.addEventListener?.('resize', state.resize);
+	}
+	return state;
+};
+
+ZCB.closeBreadcrumbPopup = function (state) {
+	const trigger = state.trigger;
+	state.trigger = null;
+	trigger?.setAttribute('aria-expanded', 'false');
+	try {
+		if (trigger) state.popup?.hidePopup?.();
+	}
+	catch (e) {
+		// 窗口关闭期间 popup 可能已销毁。
+	}
+};
+
+ZCB.destroyBreadcrumb = function (win, bar) {
+	if (!bar) return;
+	const state = ZCB._breadcrumbStates.get(bar);
+	if (state) {
+		state.observer?.disconnect();
+		if (!state.observer) win.removeEventListener?.('resize', state.resize);
+		ZCB.closeBreadcrumbPopup(state);
+		state.popupSet?.remove();
+		ZCB._breadcrumbStates.delete(bar);
+	}
+	bar.remove();
+};
+
+// 使用 Zotero/Gecko 原生 XUL 菜单：键盘、窗口边缘避让、点击外部关闭由原生处理，
+// 菜单在 popupset 中绘制，不占用路径栏或收藏夹树的任何布局空间。
+ZCB.openBreadcrumbPopup = function (win, state, button, entries) {
+	const doc = win.document;
+	const make = name => doc.createXULElement
+		? doc.createXULElement(name)
+		: doc.createElementNS('http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul', name);
+	if (state.trigger === button) {
+		ZCB.closeBreadcrumbPopup(state);
 		return;
 	}
-	bar.textContent = '';
+	ZCB.closeBreadcrumbPopup(state);
+	if (!state.popup) {
+		state.popupSet = make('popupset');
+		state.popupSet.id = 'zcb-breadcrumb-popups';
+		state.popup = make('menupopup');
+		state.popup.id = 'zcb-breadcrumb-popup';
+		state.popup.addEventListener('popuphidden', () => {
+			state.trigger?.setAttribute('aria-expanded', 'false');
+			state.trigger = null;
+		});
+		state.popupSet.appendChild(state.popup);
+		doc.documentElement.appendChild(state.popupSet);
+	}
+	state.popup.textContent = '';
+	for (const entry of entries) {
+		const item = make('menuitem');
+		item.setAttribute('label', entry.name);
+		item.setAttribute('tooltiptext', entry.title);
+		if (!entry.activate) {
+			item.setAttribute('disabled', 'true');
+		}
+		else {
+			item.addEventListener('command', () => {
+				ZCB.closeBreadcrumbPopup(state);
+				entry.activate();
+			});
+		}
+		state.popup.appendChild(item);
+	}
+	state.trigger = button;
+	button.setAttribute('aria-expanded', 'true');
+	try {
+		state.popup.openPopup(button, 'after_start', 0, 0, false, false);
+	}
+	catch (e) {
+		ZCB.closeBreadcrumbPopup(state);
+		Zotero.logError(e);
+	}
+};
 
+ZCB.layoutBreadcrumb = function (win, bar, state) {
+	ZCB.closeBreadcrumbPopup(state);
+	state.width = bar.clientWidth;
+	const metrics = ZCB.BREADCRUMB_METRICS;
+	// 初始隐藏窗口宽度为 0 时先显示完整路径，ResizeObserver 会在可见时重算。
+	const available = state.width > 0 ? Math.max(0, state.width - metrics.padding) : Infinity;
+	const css = win.getComputedStyle?.(bar);
+	const family = css?.fontFamily || 'sans-serif';
+	const fontSize = css?.fontSize || '12px';
+	const cache = new Map();
+	const measure = (text, entry) => {
+		if (available === Infinity) return 0;
+		const bold = /zcb-(lib|current)/.test(entry.className);
+		const key = (bold ? 'b' : 'n') + text;
+		if (!cache.has(key)) {
+			let width;
+			if (state.context) {
+				state.context.font = `${bold ? 600 : 400} ${fontSize} ${family}`;
+				width = state.context.measureText(text).width;
+			}
+			else {
+				const px = parseFloat(fontSize) || 12;
+				width = Array.from(text).reduce((sum, c) => sum + (c.charCodeAt(0) > 255 ? px : px * .65), 0);
+			}
+			cache.set(key, Math.ceil(width) + 1);
+		}
+		return cache.get(key);
+	};
+	const { visible, hidden } = ZCB.fitBreadcrumb(state.segments, available, measure);
+	bar.textContent = '';
+	if (hidden.length) {
+		const button = ZCB.el(win, 'button', 'zcb-overflow', '···');
+		button.type = 'button';
+		button.title = '查看未完整显示的分类';
+		button.setAttribute('aria-label', button.title);
+		button.setAttribute('aria-haspopup', 'menu');
+		button.setAttribute('aria-expanded', 'false');
+		button.addEventListener('click', event => {
+			event.preventDefault();
+			event.stopPropagation();
+			ZCB.openBreadcrumbPopup(win, state, button, hidden.map(i => state.segments[i]));
+		});
+		bar.appendChild(button);
+	}
+	visible.forEach((part, index) => {
+		if (index) {
+			const gap = part.i - visible[index - 1].i > 1;
+			const sep = ZCB.el(win, 'span', gap ? 'zcb-sep zcb-gap' : 'zcb-sep', gap ? '›…›' : '›');
+			sep.setAttribute('aria-hidden', 'true');
+			bar.appendChild(sep);
+		}
+		const entry = state.segments[part.i];
+		const el = ZCB.el(win, entry.activate ? 'a' : 'span', entry.className, part.text);
+		el.title = entry.title;
+		if (entry.activate) {
+			el.href = '#';
+			el.addEventListener('click', event => {
+				event.preventDefault();
+				event.stopPropagation();
+				entry.activate();
+			});
+		}
+		bar.appendChild(el);
+	});
+};
+
+ZCB.render = function (win, bar) {
+	const view = win.ZoteroPane?.collectionsView;
+	if (!view) return;
+	const state = ZCB.breadcrumbState(win, bar);
+	const segments = [];
+	const add = (name, className, title = name, activate = null) =>
+		segments.push({ name, className: className ? 'zcb-crumb ' + className : 'zcb-crumb', title, activate });
 	let selected = [];
 	try {
 		selected = view.getSelectedCollections() || [];
@@ -617,94 +936,39 @@ ZCB.render = function (win, bar) {
 	catch (e) {
 		selected = [];
 	}
-
-	// 选中的不是分类：可能是文库、已保存的搜索、回收站/重复条目/未分类等特殊节点，或者什么都没有
-	if (selected.length !== 1) {
+	if (selected.length === 1) {
+		const collection = selected[0];
+		const chain = ZCB.ancestorChain(collection);
+		const library = ZCB.libraryOf(collection);
+		if (ZCB.shouldShowLibrary(library)) {
+			add(library.name, 'zcb-lib', library.name,
+				typeof view.selectLibrary === 'function' ? () => view.selectLibrary(library.id) : null);
+		}
+		chain.forEach((col, i) => {
+			const current = i === chain.length - 1;
+			add(col.name, current ? 'zcb-current' : '', ZCB.pathString(col),
+				current ? null : () => view.selectCollection(col.id));
+		});
+	}
+	else {
+		// 文库、已保存搜索、回收站等保留原有显示语义；没有选中时留空但不隐藏。
 		const treeRows = win.ZoteroPane?.getCollectionTreeRows?.();
-		if (Array.isArray(treeRows) && treeRows.length === 1 && treeRows[0]) {
-			const row = treeRows[0];
-			const isLib = !!row.isLibrary?.();
-			const name = row.getName?.();
-			if (name) {
-				const el = ZCB.el(win, 'span', isLib ? 'zcb-crumb zcb-lib' : 'zcb-crumb zcb-current', name);
-				el.title = name;
-				bar.appendChild(el);
-				bar.style.display = '';
-				return;
-			}
-		}
-		const search = ZCB.selectedSearch(view);
-		if (search) {
-			const el = ZCB.el(win, 'span', 'zcb-crumb zcb-current', search.name);
-			el.title = search.name;
-			bar.appendChild(el);
-			bar.style.display = '';
-			return;
-		}
-		const library = ZCB.selectedLibrary(win, view);
-		if (library) {
-			const el = ZCB.el(win, 'span', 'zcb-crumb zcb-lib', library.name);
-			el.title = library.name;
-			bar.appendChild(el);
-			bar.style.display = '';
+		const row = Array.isArray(treeRows) && treeRows.length === 1 ? treeRows[0] : null;
+		const name = row?.getName?.();
+		if (name) {
+			add(name, row.isLibrary?.() ? 'zcb-lib' : 'zcb-current');
 		}
 		else {
-			bar.style.display = 'none';
+			const search = ZCB.selectedSearch(view);
+			const library = search ? null : ZCB.selectedLibrary(win, view);
+			if (search) add(search.name, 'zcb-current');
+			else if (library) add(library.name, 'zcb-lib');
 		}
-		return;
 	}
-
-	const collection = selected[0];
-	const chain = ZCB.ancestorChain(collection);
-	const library = ZCB.libraryOf(collection);
-
+	state.segments = segments;
 	bar.style.display = '';
-
-	// 文库段：个人库不显示，群组库保留且支持点击跳转
-	if (ZCB.shouldShowLibrary(library)) {
-		let libEl;
-		if (typeof view.selectLibrary === 'function') {
-			libEl = ZCB.el(win, 'a', 'zcb-crumb zcb-lib', library.name);
-			libEl.href = '#';
-			libEl.addEventListener('click', (event) => {
-				event.preventDefault();
-				event.stopPropagation();
-				view.selectLibrary(library.id);
-			});
-		}
-		else {
-			libEl = ZCB.el(win, 'span', 'zcb-crumb zcb-lib', library.name);
-		}
-		libEl.title = library.name;
-		bar.appendChild(libEl);
-		bar.appendChild(ZCB.el(win, 'span', 'zcb-sep', '›'));
-	}
-
-	// 各级分类段
-	for (let i = 0; i < chain.length; i++) {
-		const col = chain[i];
-		const isLast = (i === chain.length - 1);
-
-		let el;
-		if (isLast) {
-			el = ZCB.el(win, 'span', 'zcb-crumb zcb-current', col.name);
-		}
-		else {
-			el = ZCB.el(win, 'a', 'zcb-crumb', col.name);
-			el.href = '#';
-			el.addEventListener('click', (event) => {
-				event.preventDefault();
-				event.stopPropagation();
-				view.selectCollection(col.id);
-			});
-		}
-		el.title = ZCB.pathString(col);
-		bar.appendChild(el);
-
-		if (!isLast) {
-			bar.appendChild(ZCB.el(win, 'span', 'zcb-sep', '›'));
-		}
-	}
+	bar.title = segments.length ? segments[segments.length - 1].title : '';
+	ZCB.layoutBreadcrumb(win, bar, state);
 };
 
 /**

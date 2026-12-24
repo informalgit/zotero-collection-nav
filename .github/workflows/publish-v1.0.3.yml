@@ -1,0 +1,49 @@
+name: Publish v1.0.3
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-v1.0.3.yml
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Test, build and validate XPI
+        run: |
+          test "$(node -p "require('./manifest.json').version")" = "1.0.3"
+          node test/logic.test.js
+          node tools/build.js
+          unzip -t dist/zotero-collection-nav-1.0.3.xpi
+          unzip -p dist/zotero-collection-nav-1.0.3.xpi bootstrap.js | cmp - bootstrap.js
+          unzip -p dist/zotero-collection-nav-1.0.3.xpi manifest.json | cmp - manifest.json
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.0.3 dist/zotero-collection-nav-1.0.3.xpi --target "$GITHUB_SHA" --latest --title "Zotero 分类导航栏 v1.0.3" --notes-file - <<'NOTES'
+          ## 更新内容
+
+          - 固定单行路径栏高度，切换分类时不再因路径换行或隐藏而推动分类树。
+          - 自适应侧栏宽度，优先保留最外层和当前分类，依次展开靠近当前分类的父级。
+          - 长名称利用剩余空间进行前缀省略，点击左侧「···」可查看全部隐藏或部分折叠的分类并跳转。
+          - 保留前进/后退历史、完整路径悬停提示以及 Zotero 原生主题。
+          - 新增布局边界、菜单导航、侧栏缩放与卸载清理回归测试。
+          NOTES
+      - name: Synchronize automatic update manifest after release
+        run: |
+          node tools/make-update-json.js
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update.json
+          git commit -m "chore: update.json for v1.0.3"
+          git push origin HEAD:main

@@ -48,17 +48,25 @@ function makeDoc() {
 		className: '',
 		children: [],
 		attributes: {},
-		textContent: '',
+		_text: '',
+		get textContent() { return this._text; },
+		set textContent(value) { this._text = value; this.children = []; },
 		title: '',
 		style: {},
-		appendChild(c) { this.children.push(c); return c; },
-		insertBefore(c) { this.children.push(c); return c; },
-		addEventListener() {},
+		appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+		insertBefore(c) { return this.appendChild(c); },
+		remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); this.parentNode = null; },
+		listeners: {},
+		addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+		dispatch(type) { for (const fn of this.listeners[type] || []) fn({ preventDefault() {}, stopPropagation() {} }); },
+		getContext() { return { measureText: text => ({ width: Array.from(text).length * 10 }) }; },
+		openPopup(anchor) { this.anchor = anchor; this.open = true; },
+		hidePopup() { this.open = false; this.dispatch('popuphidden'); },
 		removeEventListener() {},
 		querySelector() { return null; },
 		setAttribute(k, v) { this.attributes[k] = v; },
 	});
-	return { createElement: makeEl, getElementById: () => null, documentElement: makeEl('html'), head: makeEl('head') };
+	return { createElement: makeEl, createXULElement: makeEl, getElementById: () => null, documentElement: makeEl('html'), head: makeEl('head') };
 }
 
 const sandbox = {
@@ -167,7 +175,93 @@ const win3 = {
 };
 const bar3 = win3.document.createElement('div');
 ZCB.render(win3, bar3);
-check('无选中时隐藏', bar3.style.display, 'none');
+check('无选中时仍保留固定高度', bar3.style.display, '');
+check('无选中时路径为空', bar3.children.length, 0);
+
+// 自适应面包屑：确定性文字测量与 DOM mock。
+const widthOf = s => Array.from(s).length * 10;
+const pathNames = ['Root', '完全隐藏的外部分类', '分类Aasdasda', 'Leaf'];
+const layoutSegments = pathNames.map(name => ({ name }));
+const layoutAt = width => ZCB.fitBreadcrumb(layoutSegments, width, widthOf);
+const asText = result => result.visible.map(s => s.text).join('|');
+check('宽侧栏完整显示，不产生溢出菜单', asText(layoutAt(450)), pathNames.join('|'));
+check('宽侧栏无隐藏段', layoutAt(450).hidden.length, 0);
+const narrow = layoutAt(180);
+check('窄侧栏最外层完整显示', narrow.visible[0].text, 'Root');
+check('窄侧栏当前分类完整显示', narrow.visible.at(-1).text, 'Leaf');
+check('利用剩余空间显示长名称尾部', narrow.visible[1].text, '…da');
+check('被完全与部分折叠的分类均收录于菜单', narrow.hidden.join(','), '1,2');
+const expanded = layoutAt(240);
+check('加宽时优先展开最近父级名称', expanded.visible[1].text.endsWith('asdasda'), true);
+check('长单层名称前缀省略', asText(ZCB.fitBreadcrumb([{ name: '分类Aasdasda' }], 87, widthOf)), '…dasda');
+check('单层部分折叠也在溢出菜单中', ZCB.fitBreadcrumb([{ name: '分类Aasdasda' }], 87, widthOf).hidden.join(','), '0');
+check('Unicode 字素不被切断', ZCB.suffixLabel('前缀😀汉字', 30, widthOf), '…汉字');
+check('超窄布局仍保留当前分类后缀', asText(layoutAt(57)), '…af');
+
+// 枚举宽度，确保不超过实际可用空间、顺序正确、菜单恰好列出所有未完整显示的分类。
+const fitsAll = Array.from({ length: 424 }, (_, i) => i + 27).every(width => {
+	const { visible, hidden } = layoutAt(width);
+	const cost = visible.reduce((sum, item, i) => sum + widthOf(item.text)
+		+ (i ? (item.i - visible[i - 1].i > 1 ? 25 : 13) : 0), hidden.length ? 27 : 0);
+	const correctOrder = visible.every((item, i) => i === 0 || item.i > visible[i - 1].i);
+	const correctHidden = layoutSegments.every((s, i) =>
+		hidden.includes(i) === !visible.some(item => item.i === i && item.text === s.name));
+	return cost <= width && correctOrder && correctHidden;
+});
+check('424 个宽度：无溢出、路径顺序与菜单内容均正确', fitsAll, true);
+check('固定高度、禁止换行与横向溢出', /#zcb-breadcrumb\s*\{[^}]*flex-wrap: nowrap;[^}]*height: 30px;[^}]*min-height: 30px;[^}]*max-height: 30px;[^}]*overflow: hidden;/s.test(ZCB.STYLE), true);
+
+// 实际渲染路径、ResizeObserver、溢出菜单点击与销毁。
+collections[30] = { id: 30, name: pathNames[0], libraryID: 1, parentID: false };
+for (let i = 1; i < pathNames.length; i++)
+	collections[30 + i] = { id: 30 + i, name: pathNames[i], libraryID: 1, parentID: 29 + i };
+
+let selectedLayout = collections[33], collectionReads = 0, clickedId = null, observer;
+const layoutWin = {
+	document: makeDoc(),
+	ZoteroPane: { collectionsView: {
+		getSelectedCollections() { collectionReads++; return selectedLayout ? [selectedLayout] : []; },
+		selectCollection(id) { clickedId = id; },
+	} },
+	ResizeObserver: class {
+		constructor(cb) { this.cb = cb; observer = this; }
+		observe(target) { this.target = target; }
+		disconnect() { this.disconnected = true; }
+	},
+};
+const layoutBar = layoutWin.document.createElement('div');
+layoutWin.document.documentElement.appendChild(layoutBar);
+layoutBar.clientWidth = 196;
+ZCB.render(layoutWin, layoutBar);
+const moreButton = layoutBar.children[0];
+check('窄侧栏左侧有溢出按钮', moreButton.className, 'zcb-overflow');
+check('实际渲染中间缺失标记', layoutBar.children.some(c => c.textContent === '›…›'), true);
+check('实际渲染保留长名称末尾', layoutBar.children.some(c => c.className === 'zcb-crumb' && c.textContent.startsWith('…')), true);
+moreButton.dispatch('click');
+const layoutState = ZCB._breadcrumbStates.get(layoutBar);
+const menu = layoutState.popup;
+check('原生菜单独立于路径栏和分类树', layoutState.popupSet.parentNode, layoutWin.document.documentElement);
+check('菜单含完整隐藏和部分折叠名称', menu.children.map(c => c.attributes.label).join('|'), pathNames.slice(1, 3).join('|'));
+check('菜单打开并锚定左侧按钮', menu.open && menu.anchor === moreButton, true);
+menu.children[1].dispatch('command');
+check('点击部分折叠分类跳转原分类 ID', clickedId, 32);
+check('菜单跳转后关闭', menu.open, false);
+moreButton.dispatch('click');
+layoutBar.clientWidth = 500;
+observer.cb();
+check('拖宽侧栏后恢复完整路径', layoutBar.children.map(c => c.textContent).join('|'), pathNames.join('|›|'));
+check('侧栏重排不重新读取 Zotero 分类或触发历史', collectionReads, 1);
+check('拖宽时旧菜单关闭', menu.open, false);
+selectedLayout = null;
+ZCB.render(layoutWin, layoutBar);
+check('深层切换到无选中仍保留固定栏', layoutBar.style.display, '');
+check('切换无选中后无旧路径', layoutBar.children.length, 0);
+ZCB.destroyBreadcrumb(layoutWin, layoutBar);
+check('停用时断开 ResizeObserver', observer.disconnected, true);
+check('停用时移除路径栏和原生菜单', layoutWin.document.documentElement.children.length, 0);
+check('停用时移除布局状态', ZCB._breadcrumbStates.has(layoutBar), false);
+observer.cb();
+check('销毁后迟到的 ResizeObserver 不重排', layoutBar.children.length, 0);
 
 // 环路保护：父子成环不死循环
 check('ancestorChain 环路保护', ZCB.ancestorChain(collections[91]).map(c => c.id).join(','), '92,91');
