@@ -1,0 +1,31 @@
+<vbox id="zcb-preferences" xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul" xmlns:html="http://www.w3.org/1999/xhtml">
+  <html:div class="zcb-settings">
+    <html:fieldset class="zcb-settings-modes">
+      <html:legend>导航栏显示方式</html:legend>
+      <html:label class="zcb-settings-option">
+        <html:input type="radio" name="zcb-display-mode" value="hover"/>
+        <html:span>
+          <html:span class="zcb-settings-option-name">悬停展开（推荐）</html:span>
+          <html:span class="zcb-settings-description">默认单行显示，悬停时向下展开完整路径，不移动下方分类树。</html:span>
+        </html:span>
+      </html:label>
+      <html:label class="zcb-settings-option">
+        <html:input type="radio" name="zcb-display-mode" value="menu"/>
+        <html:span>
+          <html:span class="zcb-settings-option-name">单行折叠菜单</html:span>
+          <html:span class="zcb-settings-description">尽可能显示最外层分类，点击左侧省略按钮查看未完整显示的分类。</html:span>
+        </html:span>
+      </html:label>
+    </html:fieldset>
+    <html:div class="zcb-settings-delay">
+      <html:label for="zcb-hover-delay">悬停展开延迟</html:label>
+      <html:select id="zcb-hover-delay">
+        <html:option value="0">立即</html:option>
+        <html:option value="150">150 ms</html:option>
+        <html:option value="300">300 ms</html:option>
+        <html:option value="500">500 ms</html:option>
+      </html:select>
+    </html:div>
+    <html:div class="zcb-settings-status" role="status" aria-live="polite"/>
+  </html:div>
+</vbox>

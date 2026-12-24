@@ -1,0 +1,63 @@
+#zcb-preferences .zcb-settings {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 640px;
+  padding: 12px 0;
+  color: var(--fill-primary, CanvasText);
+  font: inherit;
+}
+#zcb-preferences .zcb-settings-modes {
+  margin: 0;
+  padding: 0 0 12px;
+  border: 0;
+  min-width: 0;
+}
+#zcb-preferences .zcb-settings-modes legend {
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 12px;
+}
+#zcb-preferences .zcb-settings-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 0 0 12px;
+  cursor: pointer;
+}
+#zcb-preferences .zcb-settings-option input {
+  flex: 0 0 auto;
+  margin: 2px 0 0;
+  accent-color: var(--accent-blue, #376fa8);
+}
+#zcb-preferences .zcb-settings-option-name {
+  display: block;
+  font-weight: 500;
+}
+#zcb-preferences .zcb-settings-description {
+  display: block;
+  font-size: 12px;
+  color: var(--fill-secondary, GrayText);
+  margin-top: 3px;
+  line-height: 1.5;
+}
+#zcb-preferences .zcb-settings-delay {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--color-border, rgba(128,128,128,.25));
+}
+#zcb-preferences .zcb-settings-delay select {
+  font: inherit;
+  min-width: 110px;
+  color: var(--fill-primary, CanvasText);
+}
+#zcb-preferences .zcb-settings-delay:has(select:disabled) label {
+  opacity: .55;
+}
+#zcb-preferences .zcb-settings-status:not(:empty) {
+  margin-top: 8px;
+  color: var(--accent-red, #b64b37);
+  font-size: 12px;
+}

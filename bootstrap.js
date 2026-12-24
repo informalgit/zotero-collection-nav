@@ -43,6 +43,9 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
 	if (ZCB._stopped) {
 		return;
 	}
+	ZCB.loadSettings();
+	await ZCB.registerSettingsPane(id, rootURI || resourceURI?.spec);
+	if (ZCB._stopped) return;
 	// 注意：Zotero 的启动顺序是「先开主窗口 → 再启动插件」，
 	// 因此 onMainWindowLoad 钩子在这种启动路径下不会被触发（对所有插件都一样）。
 	// 这里主动去取主窗口并等待 collectionsView 就绪。
@@ -99,6 +102,7 @@ async function onMainWindowUnload({ window }, reason) {
 
 async function shutdown({ id, version, resourceURI, rootURI }, reason) {
 	ZCB._stopped = true;
+	ZCB.unregisterSettingsPane();
 	for (const [win, timerID] of ZCB._retryTimers.entries()) {
 		try {
 			win?.clearTimeout?.(timerID);
@@ -124,6 +128,88 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
 		// ignore
 	}
 }
+
+// 设置仅保存在当前设备，不写入 Zotero 文库。缺省采取悬停展开模式。
+ZCB.DEFAULT_SETTINGS = Object.freeze({ mode: 'hover', delay: 150 });
+ZCB.PREF_MODE = 'collection-breadcrumb.displayMode';
+ZCB.PREF_DELAY = 'collection-breadcrumb.hoverDelay';
+ZCB._settings = { ...ZCB.DEFAULT_SETTINGS };
+
+ZCB.normalizeSettings = function (settings) {
+	return {
+		mode: settings?.mode === 'menu' ? 'menu' : 'hover',
+		delay: [0, 150, 300, 500].includes(settings?.delay) ? settings.delay : 150,
+	};
+};
+
+ZCB.getSettings = function () {
+	return { ...ZCB._settings };
+};
+
+ZCB.loadSettings = function () {
+	let mode, delay;
+	try { mode = Zotero.Prefs.get(ZCB.PREF_MODE); } catch (e) {}
+	try { delay = Zotero.Prefs.get(ZCB.PREF_DELAY); } catch (e) {}
+	ZCB._settings = ZCB.normalizeSettings({ mode, delay });
+	ZCB.refreshSettingsLayouts();
+};
+
+ZCB.setSettings = function (patch) {
+	const previous = ZCB._settings;
+	const next = ZCB.normalizeSettings({ ...previous, ...patch });
+	if (next.mode === previous.mode && next.delay === previous.delay) return ZCB.getSettings();
+	// 仅更改发生变化的首选项；先持久化，再刷新 UI。
+	if (next.mode !== previous.mode) Zotero.Prefs.set(ZCB.PREF_MODE, next.mode);
+	if (next.delay !== previous.delay) Zotero.Prefs.set(ZCB.PREF_DELAY, next.delay);
+	ZCB._settings = next;
+	ZCB.refreshSettingsLayouts();
+	return ZCB.getSettings();
+};
+
+ZCB.refreshSettingsLayouts = function () {
+	for (const [win, state] of ZCB._states) {
+		const layout = ZCB._breadcrumbStates.get(state.bar);
+		if (layout) ZCB.layoutBreadcrumb(win, state.bar, layout);
+	}
+};
+
+ZCB.registerSettingsPane = async function (id, rootURI) {
+	if (!Zotero.PreferencePanes?.register || !rootURI) return;
+	const api = { getSettings: ZCB.getSettings, setSettings: ZCB.setSettings };
+	ZCB._settingsAPI = api;
+	Zotero.CollectionNav = api;
+	try {
+		const paneID = await Zotero.PreferencePanes.register({
+			pluginID: id,
+			src: rootURI + 'content/preferences.xhtml',
+			scripts: [rootURI + 'content/preferences.js'],
+			stylesheets: [rootURI + 'content/preferences.css'],
+			label: 'Collection Nav',
+			image: rootURI + 'icon.svg',
+		});
+		if (ZCB._stopped) {
+			Zotero.PreferencePanes.unregister?.(paneID);
+		}
+		else {
+			ZCB._settingsPaneID = paneID;
+		}
+	}
+	catch (e) {
+		Zotero.logError(e);
+	}
+};
+
+ZCB.unregisterSettingsPane = function () {
+	try {
+		if (ZCB._settingsPaneID) Zotero.PreferencePanes?.unregister?.(ZCB._settingsPaneID);
+	}
+	catch (e) {
+		Zotero.logError(e);
+	}
+	ZCB._settingsPaneID = null;
+	if (Zotero.CollectionNav === ZCB._settingsAPI) delete Zotero.CollectionNav;
+	ZCB._settingsAPI = null;
+};
 
 // ============================================================================
 // 样式
@@ -213,11 +299,6 @@ ZCB.STYLE = `
 	opacity: .55;
 	user-select: none;
 }
-#zcb-breadcrumb .zcb-sep.zcb-gap {
-	flex-basis: 25px;
-	width: 25px;
-	font-size: 11px;
-}
 #zcb-breadcrumb .zcb-crumb {
 	flex: 0 0 auto;
 	min-width: 0;
@@ -263,10 +344,79 @@ ZCB.STYLE = `
 #zcb-breadcrumb .zcb-overflow[aria-expanded="true"] {
 	background: var(--fill-quarternary, rgba(128, 128, 128, .24));
 }
+#zcb-breadcrumb .zcb-expand {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 15px;
+	width: 15px;
+	height: 22px;
+	margin: 0 0 0 auto;
+	padding: 0;
+	border: 0;
+	border-radius: 3px;
+	background: transparent;
+	color: var(--fill-secondary, #555);
+	cursor: pointer;
+	font: inherit;
+}
+#zcb-breadcrumb .zcb-expand:hover {
+	background: var(--fill-quinary, rgba(128, 128, 128, .12));
+}
 #zcb-breadcrumb a:focus-visible,
-#zcb-breadcrumb button:focus-visible {
+#zcb-breadcrumb button:focus-visible,
+#zcb-breadcrumb:focus-visible {
 	outline: 1px solid var(--accent-blue, #376fa8);
 	outline-offset: -1px;
+}
+#zcb-breadcrumb-hover-panel {
+	box-sizing: border-box;
+	padding: 0;
+	margin: 0;
+	--panel-padding: 0px;
+	--panel-border-radius: 0px 0px 5px 5px;
+	--panel-border-color: var(--color-border, rgba(128, 128, 128, .35));
+}
+#zcb-breadcrumb-hover-panel::part(content) {
+	padding: 0;
+}
+#zcb-breadcrumb-hover-panel .zcb-hover-path {
+	display: block;
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	min-height: 30px;
+	padding: 4px 7px;
+	overflow: auto;
+	overflow-wrap: anywhere;
+	white-space: normal;
+	font-size: 12px;
+	font-weight: 400;
+	line-height: 22px;
+	color: var(--fill-primary, CanvasText);
+	background: var(--material-background, Canvas);
+}
+#zcb-breadcrumb-hover-panel .zcb-crumb {
+	white-space: normal;
+	overflow-wrap: anywhere;
+	border-radius: 3px;
+}
+#zcb-breadcrumb-hover-panel a.zcb-crumb {
+	color: var(--accent-blue, #376fa8);
+	cursor: pointer;
+	text-decoration: none;
+}
+#zcb-breadcrumb-hover-panel a.zcb-crumb:hover {
+	background: var(--fill-quinary, rgba(128, 128, 128, .12));
+}
+#zcb-breadcrumb-hover-panel .zcb-sep {
+	opacity: .55;
+	user-select: none;
+}
+#zcb-breadcrumb-hover-panel .zcb-current,
+#zcb-breadcrumb-hover-panel .zcb-lib {
+	font-weight: 600;
 }
 `;
 
@@ -660,7 +810,7 @@ ZCB.shouldShowLibrary = function (library) {
 // ============================================================================
 
 // 路径布局与 Zotero 数据/DOM 分离，便于离线测试。宽度与上方 CSS 一致。
-ZCB.BREADCRUMB_METRICS = { padding: 16, separator: 13, gap: 25, overflow: 27 };
+ZCB.BREADCRUMB_METRICS = { padding: 16, separator: 13, arrow: 15, overflow: 27 };
 
 ZCB.graphemes = function (text) {
 	if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
@@ -684,68 +834,54 @@ ZCB.suffixLabel = function (name, limit, measure) {
 };
 
 /**
- * 完整路径能放下时不显示溢出按钮。否则优先完整保留最外层和当前分类，
- * 从当前分类向外展开父级；最后一个放不下的父级使用剩余宽度显示名称尾部。
- * 极窄时优先保证当前分类仍可辨认，并将所有不完整段放入溢出菜单。
+ * 从最外层起连续保留完整名称，不为末尾或近端父级预留空间。
+ * 第一项放不下的名称允许显示尽可能长的后缀，其后层级收起。
+ * 菜单模式保留左侧溢出按钮；悬停模式的右侧展开指示器不得牺牲完整层级。
  */
-ZCB.fitBreadcrumb = function (segments, width, measure) {
+ZCB.fitBreadcrumb = function (segments, width, measure, mode = 'hover') {
 	const m = ZCB.BREADCRUMB_METRICS;
-	const last = segments.length - 1;
-	const make = (i, text = segments[i].name) => ({ i, text });
-	const all = segments.map((s, i) => make(i));
-	const size = (i, text) => measure(text, segments[i]);
-	const cost = entries => entries.reduce((total, entry, j) =>
-		total + size(entry.i, entry.text)
-		+ (j ? (entry.i - entries[j - 1].i > 1 ? m.gap : m.separator) : 0), 0);
-	if (!segments.length || cost(all) <= width) {
-		return { visible: all, hidden: [] };
+	const fullWidths = segments.map(s => measure(s.name, s));
+	const total = fullWidths.reduce((sum, n) => sum + n, 0) + Math.max(0, segments.length - 1) * m.separator;
+	if (!segments.length || total <= width) {
+		return { visible: segments.map((s, i) => ({ i, text: s.name })), hidden: [], trigger: null };
 	}
-	const limit = Math.max(0, width - m.overflow);
-	const abbreviated = (i, room) => ZCB.suffixLabel(segments[i].name, room, text => size(i, text));
-	let visible = [];
-	const current = segments[last].name;
-	if (last === 0) {
-		const part = abbreviated(last, limit);
-		if (part) visible.push(make(last, part));
+	function fit(limit) {
+		const visible = [];
+		let fullCount = 0;
+		for (let i = 0; i < segments.length; i++) {
+			const room = limit - (i ? m.separator : 0);
+			if (fullWidths[i] <= room) {
+				visible.push({ i, text: segments[i].name });
+				fullCount++;
+				limit = room - fullWidths[i];
+				continue;
+			}
+			const part = ZCB.suffixLabel(segments[i].name, room, s => measure(s, segments[i]));
+			if (part && (part !== '…' || i === 0)) visible.push({ i, text: part });
+			break;
+		}
+		return { visible, fullCount };
+	}
+	let fitted, trigger;
+	if (mode === 'menu') {
+		trigger = 'menu';
+		fitted = fit(Math.max(0, width - m.overflow));
 	}
 	else {
-		const gap = last > 1 ? m.gap : m.separator;
-		const rootWidth = size(0, segments[0].name);
-		const minCurrent = Math.min(size(last, current),
-			size(last, '…' + ZCB.graphemes(current).slice(-3).join('')));
-		if (rootWidth + gap + minCurrent <= limit) {
-			visible = [make(0), make(last, abbreviated(last, limit - rootWidth - gap))];
+		const solo = fit(width);
+		const withArrow = fit(Math.max(0, width - m.arrow));
+		// 不因装饰性的展开指示器而牺牲一个本来能完整显示的分类。
+		if (withArrow.fullCount > 0 && withArrow.fullCount === solo.fullCount) {
+			trigger = 'hover';
+			fitted = withArrow;
 		}
 		else {
-			const part = abbreviated(last, limit);
-			if (part) visible = [make(last, part)];
-			const rootPart = abbreviated(0, limit - cost(visible) - gap);
-			if (visible.length && rootPart && rootPart !== '…') {
-				visible.unshift(make(0, rootPart));
-			}
-		}
-		if (visible.length && visible[visible.length - 1].text === current) {
-			// 保证后缀路径的连续性；最外层与后缀之间如有缺失，使用 ›…›。
-			const stop = visible[0].i === 0 ? 1 : 0;
-			for (let i = last - 1; i >= stop; i--) {
-				const candidate = [...visible, make(i)].sort((a, b) => a.i - b.i);
-				const fullCost = cost(candidate);
-				if (fullCost <= limit) {
-					visible = candidate;
-					continue;
-				}
-				const part = abbreviated(i, limit - fullCost + size(i, segments[i].name));
-				if (part && part !== '…') {
-					const partial = [...visible, make(i, part)].sort((a, b) => a.i - b.i);
-					if (cost(partial) <= limit) visible = partial;
-				}
-				break;
-			}
+			trigger = null;
+			fitted = solo;
 		}
 	}
-	const shown = new Map(visible.map(s => [s.i, s.text]));
-	const hidden = segments.map((s, i) => i).filter(i => shown.get(i) !== segments[i].name);
-	return { visible, hidden };
+	const hidden = segments.map((s, i) => i).slice(fitted.fullCount);
+	return { visible: fitted.visible, hidden, trigger };
 };
 
 /**
@@ -755,7 +891,8 @@ ZCB.fitBreadcrumb = function (segments, width, measure) {
 ZCB.breadcrumbState = function (win, bar) {
 	let state = ZCB._breadcrumbStates.get(bar);
 	if (state) return state;
-	state = { segments: [], width: null, popupSet: null, popup: null, trigger: null };
+	state = { win, bar, segments: [], hidden: [], width: null, popupSet: null, popup: null, trigger: null,
+		hoverOpen: false, pointerInBar: false, pointerInPanel: false, hoverOpenTimer: null, hoverCloseTimer: null };
 	ZCB._breadcrumbStates.set(bar, state);
 	try {
 		const canvas = win.document.createElementNS?.('http://www.w3.org/1999/xhtml', 'canvas')
@@ -777,10 +914,200 @@ ZCB.breadcrumbState = function (win, bar) {
 	else {
 		win.addEventListener?.('resize', state.resize);
 	}
+	state.onEnter = () => {
+		state.pointerInBar = true;
+		ZCB.scheduleHoverOpen(state);
+	};
+	state.onLeave = () => {
+		state.pointerInBar = false;
+		ZCB.scheduleHoverClose(state);
+	};
+	state.onBarKey = event => {
+		if (event.target === bar && (event.key === 'Enter' || event.key === ' ')) {
+			if (state.mode === 'hover' && state.hidden.length) {
+				event.preventDefault();
+				ZCB.openHover(state, true);
+			}
+		}
+	};
+	state.onHoverOutside = event => {
+		if (!state.bar.contains?.(event.target) && !state.hoverPanel?.contains?.(event.target)) ZCB.closeHover(state);
+	};
+	state.onHoverBlur = () => ZCB.closeHover(state);
+	state.onHoverEscape = event => {
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopPropagation();
+			ZCB.closeHover(state);
+			(state.hoverTrigger || state.bar).focus?.();
+		}
+	};
+	bar.addEventListener('mouseenter', state.onEnter);
+	bar.addEventListener('mouseleave', state.onLeave);
+	bar.addEventListener('keydown', state.onBarKey);
+
 	return state;
 };
 
+// 原生 popupset 中的 panel 作为覆盖层，绝不参与分类树的布局。
+ZCB.HOVER_CLOSE_DELAY = 170;
+
+ZCB.cancelHoverTimers = function (state) {
+	for (const key of ['hoverOpenTimer', 'hoverCloseTimer']) {
+		if (state[key] != null) {
+			state.win.clearTimeout?.(state[key]);
+			state[key] = null;
+		}
+	}
+};
+
+ZCB.closeHover = function (state, hide = true) {
+	ZCB.cancelHoverTimers(state);
+	const wasOpen = state.hoverOpen;
+	state.hoverOpen = false;
+	state.pointerInPanel = false;
+	state.hoverTrigger?.setAttribute('aria-expanded', 'false');
+	state.bar.setAttribute('aria-expanded', 'false');
+	if (wasOpen) {
+		state.win.document.removeEventListener?.('mousedown', state.onHoverOutside, true);
+		state.win.document.removeEventListener?.('keydown', state.onHoverEscape, true);
+		state.win.removeEventListener?.('blur', state.onHoverBlur);
+	}
+	if (wasOpen && hide) {
+		try { state.hoverPanel?.hidePopup?.(); } catch (e) {}
+	}
+};
+
+ZCB.scheduleHoverOpen = function (state) {
+	if (state.mode !== 'hover' || !state.hidden?.length) return;
+	ZCB.cancelHoverTimers(state);
+	if (state.hoverOpen) return;
+	if (ZCB._settings.delay === 0) {
+		ZCB.openHover(state);
+		return;
+	}
+	state.hoverOpenTimer = state.win.setTimeout(() => {
+		state.hoverOpenTimer = null;
+		if (state.pointerInBar && ZCB._breadcrumbStates.get(state.bar) === state) ZCB.openHover(state);
+	}, ZCB._settings.delay);
+};
+
+ZCB.scheduleHoverClose = function (state) {
+	ZCB.cancelHoverTimers(state);
+	if (!state.hoverOpen) return;
+	state.hoverCloseTimer = state.win.setTimeout(() => {
+		state.hoverCloseTimer = null;
+		if (!state.pointerInBar && !state.pointerInPanel
+			&& !state.bar.matches?.(':hover') && !state.hoverPanel?.matches?.(':hover')) {
+			ZCB.closeHover(state);
+		}
+	}, ZCB.HOVER_CLOSE_DELAY);
+};
+
+ZCB.createXULElement = function (win, name) {
+	const doc = win.document;
+	return doc.createXULElement
+		? doc.createXULElement(name)
+		: doc.createElementNS('http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul', name);
+};
+
+ZCB.ensurePopupSet = function (win, state) {
+	if (!state.popupSet) {
+		state.popupSet = ZCB.createXULElement(win, 'popupset');
+		state.popupSet.id = 'zcb-breadcrumb-popups';
+		win.document.documentElement.appendChild(state.popupSet);
+	}
+	return state.popupSet;
+};
+
+ZCB.crumbNode = function (win, entry, text, close = null) {
+	const el = ZCB.el(win, entry.activate ? 'a' : 'span', entry.className, text);
+	el.title = entry.title;
+	if (entry.activate) {
+		el.href = '#';
+		el.addEventListener('click', event => {
+			event.preventDefault();
+			event.stopPropagation();
+			close?.();
+			entry.activate();
+		});
+	}
+	return el;
+};
+
+ZCB.openHover = function (state, focus = false) {
+	if (state.mode !== 'hover' || !state.hidden?.length || state.hoverOpen) return;
+	const { win, bar } = state;
+	const doc = win.document;
+	ZCB.cancelHoverTimers(state);
+	if (!state.hoverPanel) {
+		const panel = ZCB.createXULElement(win, 'panel');
+		panel.id = 'zcb-breadcrumb-hover-panel';
+		panel.setAttribute('noautofocus', 'true');
+		panel.setAttribute('noautohide', 'true');
+		panel.setAttribute('animate', 'false');
+		panel.setAttribute('level', 'top');
+		panel.setAttribute('role', 'dialog');
+		panel.setAttribute('aria-label', '完整分类路径');
+		const body = ZCB.el(win, 'div', 'zcb-hover-path');
+		body.setAttribute('tabindex', '-1');
+		panel.appendChild(body);
+		ZCB.ensurePopupSet(win, state).appendChild(panel);
+		state.hoverPanel = panel;
+		state.hoverBody = body;
+		panel.addEventListener('mouseenter', () => {
+			state.pointerInPanel = true;
+			ZCB.cancelHoverTimers(state);
+		});
+		panel.addEventListener('mouseleave', () => {
+			state.pointerInPanel = false;
+			ZCB.scheduleHoverClose(state);
+		});
+		panel.addEventListener('popuphidden', () => ZCB.closeHover(state, false));
+	}
+	const rect = bar.getBoundingClientRect?.();
+	const width = rect?.width || bar.clientWidth;
+	if (!width) return;
+	const body = state.hoverBody;
+	const panel = state.hoverPanel;
+	// 面板从路径条的左上角覆盖原路径条，并向下铺开；限制宽度和极深路径的最大高度。
+	panel.style.width = width + 'px';
+	panel.style.minWidth = width + 'px';
+	panel.style.maxWidth = width + 'px';
+	panel.setAttribute('width', String(Math.round(width)));
+	body.style.maxWidth = Math.max(0, width - 2) + 'px';
+	body.style.maxHeight = Math.min(360, Math.max(30, (win.innerHeight || 600) - (rect?.top || 0) - 8)) + 'px';
+	body.textContent = '';
+	for (let i = 0; i < state.segments.length; i++) {
+		const entry = state.segments[i];
+		if (i) {
+			const sep = ZCB.el(win, 'span', 'zcb-sep', ' › ');
+			sep.setAttribute('aria-hidden', 'true');
+			body.appendChild(sep);
+		}
+		body.appendChild(ZCB.crumbNode(win, entry, entry.name, () => ZCB.closeHover(state)));
+	}
+	state.hoverOpen = true;
+	state.hoverTrigger?.setAttribute('aria-expanded', 'true');
+	bar.setAttribute('aria-expanded', 'true');
+	doc.addEventListener?.('mousedown', state.onHoverOutside, true);
+	doc.addEventListener?.('keydown', state.onHoverEscape, true);
+	win.addEventListener?.('blur', state.onHoverBlur);
+	try {
+		panel.openPopup(bar, 'overlap', 0, 0, false, false);
+		if (focus) {
+			const first = body.querySelector?.('a.zcb-crumb') || body;
+			first.focus?.();
+		}
+	}
+	catch (e) {
+		ZCB.closeHover(state);
+		Zotero.logError(e);
+	}
+};
+
 ZCB.closeBreadcrumbPopup = function (state) {
+	ZCB.closeHover(state);
 	const trigger = state.trigger;
 	state.trigger = null;
 	trigger?.setAttribute('aria-expanded', 'false');
@@ -797,6 +1124,9 @@ ZCB.destroyBreadcrumb = function (win, bar) {
 	const state = ZCB._breadcrumbStates.get(bar);
 	if (state) {
 		state.observer?.disconnect();
+		bar.removeEventListener('mouseenter', state.onEnter);
+		bar.removeEventListener('mouseleave', state.onLeave);
+		bar.removeEventListener('keydown', state.onBarKey);
 		if (!state.observer) win.removeEventListener?.('resize', state.resize);
 		ZCB.closeBreadcrumbPopup(state);
 		state.popupSet?.remove();
@@ -808,26 +1138,20 @@ ZCB.destroyBreadcrumb = function (win, bar) {
 // 使用 Zotero/Gecko 原生 XUL 菜单：键盘、窗口边缘避让、点击外部关闭由原生处理，
 // 菜单在 popupset 中绘制，不占用路径栏或收藏夹树的任何布局空间。
 ZCB.openBreadcrumbPopup = function (win, state, button, entries) {
-	const doc = win.document;
-	const make = name => doc.createXULElement
-		? doc.createXULElement(name)
-		: doc.createElementNS('http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul', name);
+	const make = name => ZCB.createXULElement(win, name);
 	if (state.trigger === button) {
 		ZCB.closeBreadcrumbPopup(state);
 		return;
 	}
 	ZCB.closeBreadcrumbPopup(state);
 	if (!state.popup) {
-		state.popupSet = make('popupset');
-		state.popupSet.id = 'zcb-breadcrumb-popups';
 		state.popup = make('menupopup');
 		state.popup.id = 'zcb-breadcrumb-popup';
 		state.popup.addEventListener('popuphidden', () => {
 			state.trigger?.setAttribute('aria-expanded', 'false');
 			state.trigger = null;
 		});
-		state.popupSet.appendChild(state.popup);
-		doc.documentElement.appendChild(state.popupSet);
+		ZCB.ensurePopupSet(win, state).appendChild(state.popup);
 	}
 	state.popup.textContent = '';
 	for (const entry of entries) {
@@ -884,9 +1208,14 @@ ZCB.layoutBreadcrumb = function (win, bar, state) {
 		}
 		return cache.get(key);
 	};
-	const { visible, hidden } = ZCB.fitBreadcrumb(state.segments, available, measure);
+	state.mode = ZCB._settings.mode;
+	const { visible, hidden, trigger } = ZCB.fitBreadcrumb(state.segments, available, measure, state.mode);
+	state.hidden = hidden;
+	state.hoverTrigger = null;
 	bar.textContent = '';
-	if (hidden.length) {
+	bar.tabIndex = state.mode === 'hover' && hidden.length ? 0 : -1;
+	bar.setAttribute('aria-expanded', 'false');
+	if (trigger === 'menu') {
 		const button = ZCB.el(win, 'button', 'zcb-overflow', '···');
 		button.type = 'button';
 		button.title = '查看未完整显示的分类';
@@ -902,24 +1231,28 @@ ZCB.layoutBreadcrumb = function (win, bar, state) {
 	}
 	visible.forEach((part, index) => {
 		if (index) {
-			const gap = part.i - visible[index - 1].i > 1;
-			const sep = ZCB.el(win, 'span', gap ? 'zcb-sep zcb-gap' : 'zcb-sep', gap ? '›…›' : '›');
+			const sep = ZCB.el(win, 'span', 'zcb-sep', '›');
 			sep.setAttribute('aria-hidden', 'true');
 			bar.appendChild(sep);
 		}
-		const entry = state.segments[part.i];
-		const el = ZCB.el(win, entry.activate ? 'a' : 'span', entry.className, part.text);
-		el.title = entry.title;
-		if (entry.activate) {
-			el.href = '#';
-			el.addEventListener('click', event => {
-				event.preventDefault();
-				event.stopPropagation();
-				entry.activate();
-			});
-		}
-		bar.appendChild(el);
+		bar.appendChild(ZCB.crumbNode(win, state.segments[part.i], part.text));
 	});
+	if (trigger === 'hover') {
+		const button = ZCB.el(win, 'button', 'zcb-expand', '⌄');
+		button.type = 'button';
+		button.title = '展开完整分类路径';
+		button.setAttribute('aria-label', button.title);
+		button.setAttribute('aria-haspopup', 'dialog');
+		button.setAttribute('aria-expanded', 'false');
+		button.addEventListener('click', event => {
+			event.preventDefault();
+			event.stopPropagation();
+			if (state.hoverOpen) ZCB.closeHover(state);
+			else ZCB.openHover(state, event.detail === 0);
+		});
+		state.hoverTrigger = button;
+		bar.appendChild(button);
+	}
 };
 
 ZCB.render = function (win, bar) {

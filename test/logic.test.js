@@ -58,15 +58,19 @@ function makeDoc() {
 		remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); this.parentNode = null; },
 		listeners: {},
 		addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
-		dispatch(type) { for (const fn of this.listeners[type] || []) fn({ preventDefault() {}, stopPropagation() {} }); },
+		dispatch(type, event = {}) { for (const fn of [...(this.listeners[type] || [])]) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...event }); },
 		getContext() { return { measureText: text => ({ width: Array.from(text).length * 10 }) }; },
-		openPopup(anchor) { this.anchor = anchor; this.open = true; },
+		openPopup(anchor, position) { this.anchor = anchor; this.position = position; this.open = true; },
 		hidePopup() { this.open = false; this.dispatch('popuphidden'); },
-		removeEventListener() {},
+		removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(f => f !== fn); },
 		querySelector() { return null; },
+		contains(node) { return this === node || this.children.some(c => c.contains(node)); },
 		setAttribute(k, v) { this.attributes[k] = v; },
 	});
-	return { createElement: makeEl, createXULElement: makeEl, getElementById: () => null, documentElement: makeEl('html'), head: makeEl('head') };
+	const docEvents = makeEl('document');
+	return { createElement: makeEl, createXULElement: makeEl, getElementById: () => null, documentElement: makeEl('html'), head: makeEl('head'),
+		addEventListener: docEvents.addEventListener.bind(docEvents), removeEventListener: docEvents.removeEventListener.bind(docEvents),
+		dispatch: docEvents.dispatch.bind(docEvents), listeners: docEvents.listeners };
 }
 
 const sandbox = {
@@ -178,47 +182,78 @@ ZCB.render(win3, bar3);
 check('无选中时仍保留固定高度', bar3.style.display, '');
 check('无选中时路径为空', bar3.children.length, 0);
 
-// 自适应面包屑：确定性文字测量与 DOM mock。
+// 新的省略算法：从最外层连续展开，不给当前分类强行预留空间。
 const widthOf = s => Array.from(s).length * 10;
-const pathNames = ['Root', '完全隐藏的外部分类', '分类Aasdasda', 'Leaf'];
+const pathNames = ['Root', '原始计算', '分类Aasdasda', 'Leaf'];
 const layoutSegments = pathNames.map(name => ({ name }));
-const layoutAt = width => ZCB.fitBreadcrumb(layoutSegments, width, widthOf);
+const layoutAt = (width, mode = 'hover') => ZCB.fitBreadcrumb(layoutSegments, width, widthOf, mode);
 const asText = result => result.visible.map(s => s.text).join('|');
-check('宽侧栏完整显示，不产生溢出菜单', asText(layoutAt(450)), pathNames.join('|'));
-check('宽侧栏无隐藏段', layoutAt(450).hidden.length, 0);
+check('宽侧栏完整显示', asText(layoutAt(450)), pathNames.join('|'));
+check('宽侧栏不显示展开按钮', layoutAt(450).trigger, null);
 const narrow = layoutAt(180);
-check('窄侧栏最外层完整显示', narrow.visible[0].text, 'Root');
-check('窄侧栏当前分类完整显示', narrow.visible.at(-1).text, 'Leaf');
-check('利用剩余空间显示长名称尾部', narrow.visible[1].text, '…da');
-check('被完全与部分折叠的分类均收录于菜单', narrow.hidden.join(','), '1,2');
-const expanded = layoutAt(240);
-check('加宽时优先展开最近父级名称', expanded.visible[1].text.endsWith('asdasda'), true);
-check('长单层名称前缀省略', asText(ZCB.fitBreadcrumb([{ name: '分类Aasdasda' }], 87, widthOf)), '…dasda');
-check('单层部分折叠也在溢出菜单中', ZCB.fitBreadcrumb([{ name: '分类Aasdasda' }], 87, widthOf).hidden.join(','), '0');
+check('最外层分类完整显示', narrow.visible[0].text, 'Root');
+check('优先保留第二层而不是末层', narrow.visible[1].text, '原始计算');
+check('剩余宽度用于下一分类名称后缀', narrow.visible[2].text, '…asda');
+check('部分与完全隐藏的分类均被记录', narrow.hidden.join(','), '2,3');
+check('悬停模式不牺牲完整分类以放置指示器', asText(layoutAt(93)), 'Root|原始计算');
+check('极窄栏优先保留顶层分类', asText(layoutAt(45)), 'Root');
+check('最外层能放下时不省略它且不强行保留叶子', asText(layoutAt(57)), 'Root');
+check('长单层名称前缀省略', asText(ZCB.fitBreadcrumb([{ name: '分类Aasdasda' }], 87, widthOf)), '…asdasda');
+check('单层部分折叠也在隐藏层级中', ZCB.fitBreadcrumb([{ name: '分类Aasdasda' }], 87, widthOf).hidden.join(','), '0');
 check('Unicode 字素不被切断', ZCB.suffixLabel('前缀😀汉字', 30, widthOf), '…汉字');
-check('超窄布局仍保留当前分类后缀', asText(layoutAt(57)), '…af');
 
-// 枚举宽度，确保不超过实际可用空间、顺序正确、菜单恰好列出所有未完整显示的分类。
-const fitsAll = Array.from({ length: 424 }, (_, i) => i + 27).every(width => {
-	const { visible, hidden } = layoutAt(width);
-	const cost = visible.reduce((sum, item, i) => sum + widthOf(item.text)
-		+ (i ? (item.i - visible[i - 1].i > 1 ? 25 : 13) : 0), hidden.length ? 27 : 0);
-	const correctOrder = visible.every((item, i) => i === 0 || item.i > visible[i - 1].i);
-	const correctHidden = layoutSegments.every((s, i) =>
-		hidden.includes(i) === !visible.some(item => item.i === i && item.text === s.name));
-	return cost <= width && correctOrder && correctHidden;
-});
-check('424 个宽度：无溢出、路径顺序与菜单内容均正确', fitsAll, true);
+const widths = Array.from({ length: 424 }, (_, i) => i + 27);
+for (const mode of ['hover', 'menu']) {
+	const fitsAll = widths.every(width => {
+		const { visible, hidden, trigger } = layoutAt(width, mode);
+		const cost = visible.reduce((sum, item, i) => sum + widthOf(item.text) + (i ? 13 : 0),
+			trigger === 'menu' ? 27 : trigger === 'hover' ? 15 : 0);
+		const contiguous = visible.every((item, i) => item.i === i);
+		const onlyLastPartial = visible.slice(0, -1).every(item => item.text === pathNames[item.i]);
+		const correctHidden = layoutSegments.every((s, i) =>
+			hidden.includes(i) === !visible.some(item => item.i === i && item.text === s.name));
+		const rootFits = width - (trigger === 'menu' ? 27 : trigger === 'hover' ? 15 : 0) >= widthOf(pathNames[0]);
+		return cost <= width && contiguous && onlyLastPartial && correctHidden
+			&& (!rootFits || visible[0]?.text === pathNames[0]);
+	});
+	check(mode + '：424 种宽度，路径连续且外层优先，无溢出，隐藏索引正确', fitsAll, true);
+}
 check('固定高度、禁止换行与横向溢出', /#zcb-breadcrumb\s*\{[^}]*flex-wrap: nowrap;[^}]*height: 30px;[^}]*min-height: 30px;[^}]*max-height: 30px;[^}]*overflow: hidden;/s.test(ZCB.STYLE), true);
 
-// 实际渲染路径、ResizeObserver、溢出菜单点击与销毁。
+// 设置本地持久化及即时应用
+const prefData = new Map(), prefWrites = [];
+Zotero.Prefs = {
+	get: key => prefData.get(key),
+	set(key, value) { prefData.set(key, value); prefWrites.push([key, value]); },
+};
+ZCB.loadSettings();
+check('新安装默认悬停展开', ZCB.getSettings().mode, 'hover');
+check('默认展开延迟 150ms', ZCB.getSettings().delay, 150);
+check('非法首选项安全回退', JSON.stringify(ZCB.normalizeSettings({ mode: 'unexpected', delay: -2 })), JSON.stringify({ mode: 'hover', delay: 150 }));
+ZCB.setSettings({ mode: 'menu', delay: 300 });
+check('模式持久化为 Zotero 本地 preference', prefData.get(ZCB.PREF_MODE), 'menu');
+check('延迟持久化为整数', prefData.get(ZCB.PREF_DELAY), 300);
+ZCB.setSettings({ mode: 'menu', delay: 300 });
+check('不重复写入相同的首选项', prefWrites.length, 2);
+ZCB.loadSettings();
+check('重新载入时恢复用户模式和延迟', JSON.stringify(ZCB.getSettings()), JSON.stringify({ mode: 'menu', delay: 300 }));
+
 collections[30] = { id: 30, name: pathNames[0], libraryID: 1, parentID: false };
 for (let i = 1; i < pathNames.length; i++)
 	collections[30 + i] = { id: 30 + i, name: pathNames[i], libraryID: 1, parentID: 29 + i };
 
 let selectedLayout = collections[33], collectionReads = 0, clickedId = null, observer;
+let timerID = 0;
+const hoverTimers = new Map();
+const tick = () => {
+	for (const [id, { fn }] of Array.from(hoverTimers.entries())) {
+		hoverTimers.delete(id);
+		fn();
+	}
+};
 const layoutWin = {
 	document: makeDoc(),
+	innerHeight: 700,
 	ZoteroPane: { collectionsView: {
 		getSelectedCollections() { collectionReads++; return selectedLayout ? [selectedLayout] : []; },
 		selectCollection(id) { clickedId = id; },
@@ -228,40 +263,133 @@ const layoutWin = {
 		observe(target) { this.target = target; }
 		disconnect() { this.disconnected = true; }
 	},
+	setTimeout(fn, ms) { hoverTimers.set(++timerID, { fn, ms }); return timerID; },
+	clearTimeout(id) { hoverTimers.delete(id); },
 };
 const layoutBar = layoutWin.document.createElement('div');
 layoutWin.document.documentElement.appendChild(layoutBar);
-layoutBar.clientWidth = 196;
+layoutBar.clientWidth = 220;
+layoutBar.getBoundingClientRect = () => ({ width: layoutBar.clientWidth, top: 50 });
 ZCB.render(layoutWin, layoutBar);
+ZCB._states.set(layoutWin, { bar: layoutBar });
+
 const moreButton = layoutBar.children[0];
-check('窄侧栏左侧有溢出按钮', moreButton.className, 'zcb-overflow');
-check('实际渲染中间缺失标记', layoutBar.children.some(c => c.textContent === '›…›'), true);
-check('实际渲染保留长名称末尾', layoutBar.children.some(c => c.className === 'zcb-crumb' && c.textContent.startsWith('…')), true);
+check('菜单模式窄侧栏有左侧溢出按钮', moreButton.className, 'zcb-overflow');
+check('实际渲染根优先完整显示', layoutBar.children[1].textContent, pathNames[0]);
+check('实际渲染第二层未被叶子抢占', layoutBar.children[3].textContent, pathNames[1]);
+check('实际渲染保留折叠名称尾部', layoutBar.children.some(c => c.className === 'zcb-crumb' && c.textContent.startsWith('…')), true);
 moreButton.dispatch('click');
 const layoutState = ZCB._breadcrumbStates.get(layoutBar);
 const menu = layoutState.popup;
 check('原生菜单独立于路径栏和分类树', layoutState.popupSet.parentNode, layoutWin.document.documentElement);
-check('菜单含完整隐藏和部分折叠名称', menu.children.map(c => c.attributes.label).join('|'), pathNames.slice(1, 3).join('|'));
+check('菜单含部分折叠与所有后续层级全名', menu.children.map(c => c.attributes.label).join('|'), pathNames.slice(2).join('|'));
 check('菜单打开并锚定左侧按钮', menu.open && menu.anchor === moreButton, true);
-menu.children[1].dispatch('command');
+menu.children[0].dispatch('command');
 check('点击部分折叠分类跳转原分类 ID', clickedId, 32);
 check('菜单跳转后关闭', menu.open, false);
+
 moreButton.dispatch('click');
+ZCB.setSettings({ mode: 'hover' });
+check('实时切换为悬停模式并关闭旧菜单', menu.open, false);
+check('悬停模式不占用左侧按钮空间', layoutBar.children[0].textContent, 'Root');
+check('切换模式不读取 Zotero 分类', collectionReads, 1);
+
+layoutBar.dispatch('mouseenter');
+check('进入导航栏采用用户设置的延迟', Array.from(hoverTimers.values())[0]?.ms, 300);
+layoutBar.dispatch('mouseleave');
+check('提前移出取消尚未展开的定时任务', hoverTimers.size, 0);
+layoutBar.dispatch('mouseenter');
+tick();
+const panel = layoutState.hoverPanel;
+check('悬停时展开原生浮层', panel.open, true);
+check('浮层宽度等于侧栏', panel.style.width, '220px');
+check('浮层以覆盖模式锚定路径栏', panel.position, 'overlap');
+check('浮层独立绘制且复用 popupset', panel.parentNode, layoutState.popupSet);
+check('完整路径每一级都在浮层中显示', layoutState.hoverBody.children.filter(c => c.className !== 'zcb-sep').map(c => c.textContent).join('|'), pathNames.join('|'));
+check('原生浮层禁止自动抢焦点', panel.attributes.noautofocus, 'true');
+check('展开时树上方路径栏未加高或隐藏', layoutBar.style.display, '');
+layoutBar.dispatch('mouseleave');
+panel.dispatch('mouseenter');
+tick();
+check('从导航栏移到浮层不闪退', panel.open, true);
+panel.dispatch('mouseleave');
+check('离开浮层使用收起宽限时间', Array.from(hoverTimers.values())[0]?.ms, 170);
+tick();
+check('离开导航栏和浮层后收起', panel.open, false);
+
+ZCB.setSettings({ delay: 0 });
+layoutBar.dispatch('mouseenter');
+check('立即模式无需等待定时器', panel.open && hoverTimers.size === 0, true);
+clickedId = null;
+layoutState.hoverBody.children[2].dispatch('click');
+check('浮层父分类可直接跳转', clickedId, 31);
+check('点击浮层路径立即关闭', panel.open, false);
+layoutBar.dispatch('mouseenter');
+check('重复进入后可再次展开', panel.open, true);
+layoutWin.document.dispatch('mousedown', { target: layoutState.hoverBody.children[0] });
+check('点击展开面板内不会误判为外部点击', panel.open, true);
+layoutWin.document.dispatch('keydown', { key: 'Escape' });
+check('Esc 可关闭展开浮层', panel.open, false);
+layoutBar.dispatch('mouseenter');
+layoutWin.document.dispatch('mousedown', { target: layoutWin.document.documentElement });
+check('点击面板之外关闭且不拦截导航操作', panel.open, false);
+check('浮层关闭清理全局临时监听', layoutWin.document.listeners.mousedown.length + layoutWin.document.listeners.keydown.length, 0);
+layoutBar.dispatch('mouseenter');
 layoutBar.clientWidth = 500;
 observer.cb();
 check('拖宽侧栏后恢复完整路径', layoutBar.children.map(c => c.textContent).join('|'), pathNames.join('|›|'));
-check('侧栏重排不重新读取 Zotero 分类或触发历史', collectionReads, 1);
-check('拖宽时旧菜单关闭', menu.open, false);
+check('拖宽关闭浮层', panel.open, false);
+check('设置和尺寸变化均不重新读取分类或历史', collectionReads, 1);
 selectedLayout = null;
 ZCB.render(layoutWin, layoutBar);
 check('深层切换到无选中仍保留固定栏', layoutBar.style.display, '');
-check('切换无选中后无旧路径', layoutBar.children.length, 0);
+check('切换无选中无旧路径', layoutBar.children.length, 0);
+
+selectedLayout = collections[33];
+layoutBar.clientWidth = 220;
+ZCB.render(layoutWin, layoutBar);
+ZCB.setSettings({ delay: 150 });
+layoutBar.dispatch('mouseenter');
+check('待展开时存在可取消的定时器', hoverTimers.size, 1);
 ZCB.destroyBreadcrumb(layoutWin, layoutBar);
+ZCB._states.delete(layoutWin);
 check('停用时断开 ResizeObserver', observer.disconnected, true);
-check('停用时移除路径栏和原生菜单', layoutWin.document.documentElement.children.length, 0);
+check('停用时取消所有悬停计时器', hoverTimers.size, 0);
+check('停用时移除路径栏和全部原生浮层', layoutWin.document.documentElement.children.length, 0);
+check('停用时注销路径栏悬停监听', layoutBar.listeners.mouseenter.length, 0);
 check('停用时移除布局状态', ZCB._breadcrumbStates.has(layoutBar), false);
 observer.cb();
-check('销毁后迟到的 ResizeObserver 不重排', layoutBar.children.length, 0);
+check('销毁后迟到的 ResizeObserver 不重排', layoutWin.document.documentElement.children.length, 0);
+
+// 设置页面脚本：用 DOM mock 验证绑定和禁用状态。
+{
+	const radioHover = { value: 'hover' }, radioMenu = { value: 'menu' }, select = {}, status = {};
+	let change, initialized = false;
+	const prefRoot = {
+		hasAttribute: () => initialized,
+		setAttribute: () => { initialized = true; },
+		querySelectorAll: () => [radioHover, radioMenu],
+		querySelector: sel => sel === '#zcb-hover-delay' ? select : status,
+		addEventListener: (type, fn) => { change = fn; },
+	};
+	Zotero.CollectionNav = { getSettings: ZCB.getSettings, setSettings: ZCB.setSettings };
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'content/preferences.js'), 'utf8'), {
+		Zotero, document: { getElementById: () => prefRoot }, window: {},
+	});
+	check('设置页反映当前悬停模式', radioHover.checked, true);
+	check('悬停模式可选择展开延迟', select.disabled, false);
+	radioMenu.checked = true;
+	change({ target: radioMenu });
+	check('从设置页直接切换菜单模式', ZCB.getSettings().mode, 'menu');
+	check('菜单模式禁用展开延迟选项', select.disabled, true);
+	radioHover.checked = true;
+	change({ target: radioHover });
+	select.value = '500';
+	change({ target: select });
+	check('通过设置页保存延迟', ZCB.getSettings().delay, 500);
+	delete Zotero.CollectionNav;
+	ZCB.setSettings({ mode: 'hover', delay: 150 });
+}
 
 // 环路保护：父子成环不死循环
 check('ancestorChain 环路保护', ZCB.ancestorChain(collections[91]).map(c => c.id).join(','), '92,91');
@@ -588,6 +716,24 @@ check(
 
 // 7. 异步回放（含跨分类、同分类、删除分类自动跳过）
 (async () => {
+	let registration, unregistered = [];
+	Zotero.PreferencePanes = {
+		async register(args) { registration = args; return 'collection-nav-pane'; },
+		unregister(id) { unregistered.push(id); },
+	};
+	await ZCB.registerSettingsPane('test-id', 'resource://test/');
+	check('原生设置页正确注册插件 ID', registration.pluginID, 'test-id');
+	check('设置页文件与脚本指向插件包', registration.src, 'resource://test/content/preferences.xhtml');
+	check('设置 API 仅暴露给当前插件', typeof Zotero.CollectionNav?.setSettings, 'function');
+	ZCB.unregisterSettingsPane();
+	check('停用时注销原生设置页', unregistered.join(','), 'collection-nav-pane');
+	check('停用时清理设置 API', Zotero.CollectionNav, undefined);
+	Zotero.PreferencePanes.register = async () => { ZCB._stopped = true; return 'late-pane'; };
+	await ZCB.registerSettingsPane('test-id', 'resource://test/');
+	check('注册期间停用会注销迟到的面板', unregistered.at(-1), 'late-pane');
+	ZCB.unregisterSettingsPane();
+	ZCB._stopped = false;
+	delete Zotero.PreferencePanes;
 	const oldRelease = ZCB.HISTORY_RELEASE_MS;
 	ZCB.HISTORY_RELEASE_MS = 0;
 

@@ -24,14 +24,17 @@ const distDir = path.join(root, 'dist');
 const outXpi = path.join(distDir, `zotero-collection-nav-${version}.xpi`);
 
 // 打进 xpi 的文件
-const files = ['manifest.json', 'bootstrap.js', 'icon.svg'];
+const files = ['manifest.json', 'bootstrap.js', 'icon.svg', 'prefs.js',
+	'content/preferences.xhtml', 'content/preferences.js', 'content/preferences.css'];
 
 // ---------------------------------------------------------------- 语法检查
 try {
-	execFileSync(process.execPath, ['--check', path.join(root, 'bootstrap.js')], { stdio: 'inherit' });
+	for (const file of files.filter(name => name.endsWith('.js'))) {
+		execFileSync(process.execPath, ['--check', path.join(root, file)], { stdio: 'inherit' });
+	}
 }
 catch (e) {
-	console.error('bootstrap.js 语法检查失败，中止打包');
+	console.error('JavaScript 语法检查失败，中止打包');
 	process.exit(1);
 }
 
