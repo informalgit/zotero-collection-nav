@@ -3,12 +3,12 @@
     "collection-breadcrumb@informalgit.github.io": {
       "updates": [
         {
-          "version": "1.1.0",
-          "update_link": "https://github.com/informalgit/zotero-collection-nav/releases/download/v1.1.0/zotero-collection-nav-1.1.0.xpi",
+          "version": "1.1.1",
+          "update_link": "https://github.com/informalgit/zotero-collection-nav/releases/download/v1.1.1/zotero-collection-nav-1.1.1.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "7.0",
-              "strict_max_version": "99.999.999"
+              "strict_max_version": "11.*"
             }
           }
         }

@@ -825,6 +825,133 @@ check(
 
 	ZCB.HISTORY_RELEASE_MS = oldRelease;
 
+	// 8. Zotero 11 多文库标签页（libraryView）与多主窗口隔离
+	{
+		const makeMultiTabWindow = () => {
+			const byId = new Map();
+			const makeEl = (tag) => ({
+				tagName: tag.toUpperCase(),
+				id: '',
+				className: '',
+				children: [],
+				parentNode: null,
+				attributes: {},
+				textContent: '',
+				title: '',
+				disabled: false,
+				style: {},
+				appendChild(c) { c.parentNode = this; this.children.push(c); if (c.id) byId.set(c.id, c); return c; },
+				insertBefore(c, ref) {
+					c.parentNode = this;
+					const idx = ref ? this.children.indexOf(ref) : -1;
+					if (idx >= 0) this.children.splice(idx, 0, c);
+					else this.children.push(c);
+					if (c.id) byId.set(c.id, c);
+					return c;
+				},
+				remove() {
+					if (this.parentNode) {
+						const i = this.parentNode.children.indexOf(this);
+						if (i >= 0) this.parentNode.children.splice(i, 1);
+					}
+					if (this.id) byId.delete(this.id);
+				},
+				addEventListener() {},
+				removeEventListener() {},
+				querySelector(sel) { return this.children.find(c => c.tagName === sel.toUpperCase()) || null; },
+				setAttribute(k, v) { this.attributes[k] = v; },
+			});
+			const doc = {
+				createElement: makeEl,
+				createElementNS: (_ns, tag) => makeEl(tag),
+				createXULElement: makeEl,
+				getElementById: (id) => byId.get(id) || null,
+				documentElement: makeEl('html'),
+				head: makeEl('head'),
+			};
+			const makeLibraryView = (suffix, initialCol, initialItemID) => {
+				let curCol = initialCol;
+				let curItem = initialItemID;
+				const colListeners = [];
+				const itemListeners = [];
+				const elements = new Map();
+				const pane = makeEl('vbox'); pane.id = 'zotero-collections-pane' + suffix; byId.set(pane.id, pane); elements.set('zotero-collections-pane', pane);
+				const toolbar = makeEl('toolbar'); toolbar.id = 'zotero-toolbar-collection-tree' + suffix; pane.appendChild(toolbar); elements.set('zotero-toolbar-collection-tree', toolbar);
+				const hbox = makeEl('hbox'); hbox.id = 'zotero-collections-toolbar' + suffix; toolbar.appendChild(hbox); elements.set('zotero-collections-toolbar', hbox);
+				const addBtn = makeEl('toolbarbutton'); addBtn.id = 'zotero-tb-collection-add' + suffix; hbox.appendChild(addBtn);
+				const spacer = makeEl('spacer'); hbox.appendChild(spacer);
+				const tree = makeEl('div'); tree.id = 'zotero-collections-tree' + suffix; pane.appendChild(tree); elements.set('zotero-collections-tree', tree);
+				const lv = {
+					_idSuffix: suffix,
+					ownerDocument: doc,
+					getElement: (baseID) => elements.get(baseID) || null,
+					getCollectionTreeRows: () => [{ id: 'C' + curCol.id, isCollection: () => true, ref: curCol, getName: () => curCol.name }],
+					collectionsView: {
+						getSelectedCollections: () => [curCol],
+						onSelect: { addListener: (fn) => colListeners.push(fn), removeListener: (fn) => { const i = colListeners.indexOf(fn); if (i >= 0) colListeners.splice(i, 1); } },
+						async selectByID(id) {
+							const num = Number(id.slice(1));
+							if (collections[num]) { curCol = collections[num]; return true; }
+							return false;
+						},
+					},
+					itemsView: {
+						get selection() { return { count: 1 }; },
+						get rowCount() { return 5; },
+						getSelectedItems: () => [curItem],
+						onSelect: { addListener: (fn) => itemListeners.push(fn), removeListener: (fn) => { const i = itemListeners.indexOf(fn); if (i >= 0) itemListeners.splice(i, 1); } },
+					},
+					_selectCol(col) { curCol = col; colListeners.forEach(fn => fn()); },
+				};
+				return lv;
+			};
+			const win = {
+				document: doc,
+				setTimeout: () => 1,
+				clearTimeout: () => {},
+				ZoteroPane: { libraryViews: [] },
+			};
+			doc.defaultView = win;
+			return { win, makeLibraryView };
+		};
+
+		const { win: w11, makeLibraryView } = makeMultiTabWindow();
+		// onMainWindowLoad 时 libraryViews 为空，不应失败或挂坏状态
+		await sandbox.onMainWindowLoad({ window: w11 });
+		check('Zotero 11 onMainWindowLoad 空 libraryViews 不提前建状态', ZCB._states.size, 0);
+
+		const lv1 = makeLibraryView('', collections[10], 101);
+		const lv2 = makeLibraryView('-2', collections[12], 201);
+		w11.ZoteroPane.libraryViews.push(lv1, lv2);
+
+		await sandbox.onLibraryViewLoad({ window: w11, libraryView: lv1 });
+		await sandbox.onLibraryViewLoad({ window: w11, libraryView: lv2 });
+
+		const st1 = ZCB._states.get(lv1);
+		const st2 = ZCB._states.get(lv2);
+		check('多文库标签页分别建立独立 state', !!st1 && !!st2 && st1 !== st2, true);
+		check('标签页 1 路径条保留主 ID 与 class', `${st1.bar.id}:${st1.bar.className}`, 'zcb-breadcrumb:zcb-breadcrumb');
+		check('标签页 2 路径条带后缀 ID 与共用 class', `${st2.bar.id}:${st2.bar.className}`, 'zcb-breadcrumb-2:zcb-breadcrumb');
+		check('标签页 2 导航组带后缀 ID 且未删掉标签页 1', `${!!w11.document.getElementById('zcb-history-nav')}:${!!w11.document.getElementById('zcb-history-nav-2')}`, 'true:true');
+		check('标签页 1 与 2 各自渲染自身选中分类', `${st1.bar.children.map(c => c.textContent).join('')}|${st2.bar.children.map(c => c.textContent).join('')}`, '超导理论|超导理论›NbC12›能带结构');
+
+		// 仅切换标签页 2 分类，不影响标签页 1 的历史与路径
+		lv2._selectCol(collections[13]);
+		check('标签页 2 切分类只更新自身历史', `${st1.history.size()}:${st2.history.size()}`, '1:2');
+		check('标签页 1 路径条不受标签页 2 切换影响', st1.bar.children.map(c => c.textContent).join(''), '超导理论');
+
+		// 关闭标签页 2：卸载自身节点但保留共享 #zcb-style 供标签页 1 使用
+		await sandbox.onLibraryViewUnload({ window: w11, libraryView: lv2 });
+		check('关闭标签页 2 后标签页 2 路径条已移除', w11.document.getElementById('zcb-breadcrumb-2'), null);
+		check('关闭标签页 2 后标签页 1 路径条完好', !!w11.document.getElementById('zcb-breadcrumb'), true);
+		check('关闭标签页 2 后共享样式仍保留', !!w11.document.getElementById('zcb-style'), true);
+
+		// 关闭整个窗口：剩余标签页 1 与共享样式全部清干净
+		await sandbox.onMainWindowUnload({ window: w11 });
+		check('关闭窗口后所有状态清零', ZCB._states.size, 0);
+		check('关闭窗口后共享样式一并移除', w11.document.getElementById('zcb-style'), null);
+	}
+
 	console.log(`\n${pass} passed, ${fail} failed`);
 	process.exit(fail ? 1 : 0);
 })().catch((err) => {
