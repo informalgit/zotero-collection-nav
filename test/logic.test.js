@@ -952,6 +952,123 @@ check(
 		check('关闭窗口后共享样式一并移除', w11.document.getElementById('zcb-style'), null);
 	}
 
+	// 9. 定位当前分类按钮（图标结构、tooltip、居中滚动、折叠祖先自动展开还原、不污染历史）
+	{
+		const locateDoc = makeDoc();
+		const locateWin = { document: locateDoc };
+		const nav = ZCB.createHistoryNav(locateWin, '-t2');
+		check('定位按钮紧跟在前进按钮之后', nav.container.children[3], nav.locateBtn);
+		check('定位按钮带视图后缀 ID', nav.locateBtn.id, 'zcb-btn-locate-t2');
+		check('定位按钮 data-dir=locate', nav.locateBtn.attributes['data-dir'], 'locate');
+		const svg = nav.locateBtn.children[0];
+		check('定位图标包含外圆 + 四向内指刻度（无中心点）', svg.children.map(c => c.tagName).join(','), 'CIRCLE,PATH');
+		check('定位 tooltip 动态格式化最新路径', ZCB.formatLocateTooltip({ viewID: 'C12', label: 'old' }), '定位当前分类：我的文库 › 超导理论 › NbC12 › 能带结构');
+
+		// 9a. 常规滚离场景：精确滚动到可视区域正中间（row=20, rowHeight=24, winHeight=200 => start=480 => offset=480-(200-24)/2=392）
+		const scrolledOffsets = [];
+		const normalHistory = ZCB.createHistory();
+		normalHistory.recordViewChange({ viewID: 'C12', label: '能带结构', itemIDs: [101] });
+		const normalNav = ZCB.createHistoryNav(locateWin);
+		let selectCalls = 0;
+		const normalView = {
+			getRowIndexByID: (id) => (id === 'C12' ? 20 : false),
+			selection: { focused: 20, select: () => { selectCalls++; } },
+			tree: {
+				_jsWindow: {
+					_getItemPosition: (idx) => idx * 24,
+					getWindowHeight: () => 200,
+					scrollTo: (offset) => scrolledOffsets.push(offset),
+				},
+			},
+		};
+		const normalState = {
+			libraryView: null,
+			view: normalView,
+			navUI: normalNav,
+			history: normalHistory,
+		};
+		ZCB.updateHistoryButtons(locateWin, normalState);
+		check('有当前视图时定位按钮启用', normalNav.locateBtn.disabled, false);
+		check('有当前视图时定位按钮 tooltip 正确', normalNav.locateBtn.title, '定位当前分类：我的文库 › 超导理论 › NbC12 › 能带结构');
+
+		const normalWin = {
+			document: locateDoc,
+			ZoteroPane: {
+				getCollectionTreeRows: () => [{ id: 'C12', isCollection: () => true, ref: collections[12], getName: () => '能带结构' }],
+				collectionsView: normalView,
+			},
+		};
+		const located = await ZCB.locateCurrentCollection(normalWin, normalState);
+		check('常规滚离定位返回 true', located, true);
+		check('常规滚离精确居中滚动到 392px', scrolledOffsets.join(','), '392');
+		check('常规滚离不触发重新选中也不污染历史', `${selectCalls}:${normalHistory.size()}`, '0:1');
+
+		// 9b. 父分类被手动折叠场景：当前打开 C12，但树选中被 Zotero 收拢到父分类 C10 且 C12 不在行表中
+		let expandedID = null;
+		let visibleRows = new Map([['C10', 4]]);
+		let silentSelectRow = null;
+		let suppressedDuringSelect = null;
+		let invalidated = 0;
+		const collapsedScrolls = [];
+		const collapsedHistory = ZCB.createHistory();
+		collapsedHistory.recordViewChange({ viewID: 'C12', label: '能带结构', itemIDs: [101] });
+		const collapsedView = {
+			getRowIndexByID: (id) => (visibleRows.has(id) ? visibleRows.get(id) : false),
+			async _expandToID(id) {
+				expandedID = id;
+				visibleRows.set('C11', 5);
+				visibleRows.set('C12', 6);
+				return 6;
+			},
+			selection: {
+				selectEventsSuppressed: false,
+				focused: 4,
+				select(idx) {
+					silentSelectRow = idx;
+					suppressedDuringSelect = this.selectEventsSuppressed;
+				},
+			},
+			tree: {
+				invalidate: () => { invalidated++; },
+				_jsWindow: {
+					_getItemPosition: (idx) => idx * 24,
+					getWindowHeight: () => 120,
+					scrollTo: (offset) => collapsedScrolls.push(offset),
+				},
+			},
+		};
+		const collapsedWin = {
+			document: locateDoc,
+			ZoteroPane: {
+				getCollectionTreeRows: () => [{ id: 'C10', isCollection: () => true, ref: collections[10], getName: () => '超导理论' }],
+				collectionsView: collapsedView,
+			},
+		};
+		const locatedCollapsed = await ZCB.locateCurrentCollection(collapsedWin, {
+			libraryView: null,
+			view: collapsedView,
+			history: collapsedHistory,
+		});
+		check('折叠父分类场景定位成功', locatedCollapsed, true);
+		check('折叠父分类场景自动展开 C12', expandedID, 'C12');
+		check('折叠父分类场景静默还原高亮到行 6', `${silentSelectRow}:${suppressedDuringSelect}:${collapsedView.selection.selectEventsSuppressed}`, '6:true:false');
+		check('折叠父分类场景刷新树绘制并居中滚动到 96px', `${invalidated}:${collapsedScrolls.join(',')}`, '1:96');
+		check('折叠父分类场景不新增历史记录', collapsedHistory.size(), 1);
+
+		// 9c. 无 _jsWindow 回退路径：调用 ensureRowIsVisible + scrollIntoView({ block: 'center' })
+		let ensuredRow = null;
+		let scrollIntoViewArg = null;
+		const fallbackView = {
+			ensureRowIsVisible: (idx) => { ensuredRow = idx; },
+		};
+		const fallbackTree = {
+			querySelector: (sel) => (sel === '[id$="-row-15"]' ? { scrollIntoView: (arg) => { scrollIntoViewArg = arg; } } : null),
+		};
+		ZCB.scrollCollectionRowToCenter(fallbackView, 15, fallbackTree);
+		check('回退路径调用 ensureRowIsVisible(15)', ensuredRow, 15);
+		check('回退路径调用 scrollIntoView(center)', scrollIntoViewArg?.block, 'center');
+	}
+
 	console.log(`\n${pass} passed, ${fail} failed`);
 	process.exit(fail ? 1 : 0);
 })().catch((err) => {

@@ -761,6 +761,11 @@ ZCB.inject = function (win, libraryView = null) {
 			event.stopPropagation();
 			ZCB.navigateHistory(win, state, 1);
 		});
+		navUI.locateBtn?.addEventListener('click', (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			ZCB.locateCurrentCollection(win, state);
+		});
 	}
 
 	// 分类重命名 / 移动 / 删除时刷新路径条与按钮提示
@@ -1877,11 +1882,11 @@ ZCB.captureSnapshot = function (win, opts = {}) {
 };
 
 /**
- * 组装按钮 tooltip 文案（动态查最新分类名与首个选中条目标题）。
+ * 解析视图记录对应的最新名称/路径（分类改名后自动反映最新路径）。
  */
-ZCB.formatHistoryTooltip = function (prefix, entry) {
+ZCB.resolveViewLabel = function (entry) {
 	if (!entry) {
-		return prefix;
+		return '';
 	}
 	let viewLabel = entry.label || '';
 	try {
@@ -1901,6 +1906,17 @@ ZCB.formatHistoryTooltip = function (prefix, entry) {
 	catch (e) {
 		// ignore
 	}
+	return viewLabel;
+};
+
+/**
+ * 组装按钮 tooltip 文案（动态查最新分类名与首个选中条目标题）。
+ */
+ZCB.formatHistoryTooltip = function (prefix, entry) {
+	if (!entry) {
+		return prefix;
+	}
+	const viewLabel = ZCB.resolveViewLabel(entry);
 
 	let itemTitle = '';
 	if (entry.itemIDs && entry.itemIDs.length && Zotero.Items?.get) {
@@ -1928,6 +1944,11 @@ ZCB.formatHistoryTooltip = function (prefix, entry) {
 	return prefix;
 };
 
+ZCB.formatLocateTooltip = function (entry) {
+	const label = ZCB.resolveViewLabel(entry);
+	return label ? `定位当前分类：${label}` : '定位当前分类';
+};
+
 ZCB.createNavIcon = function (doc) {
 	const createSvgEl = (tag) => (doc.createElementNS ? doc.createElementNS(ZCB.SVG_NS, tag) : doc.createElement(tag));
 	const svg = createSvgEl('svg');
@@ -1945,6 +1966,34 @@ ZCB.createNavIcon = function (doc) {
 	return svg;
 };
 
+ZCB.createLocateIcon = function (doc) {
+	const createSvgEl = (tag) => (doc.createElementNS ? doc.createElementNS(ZCB.SVG_NS, tag) : doc.createElement(tag));
+	const svg = createSvgEl('svg');
+	svg.setAttribute('viewBox', '0 0 20 20');
+	svg.setAttribute('width', '18');
+	svg.setAttribute('height', '18');
+	svg.setAttribute('fill', 'none');
+	svg.setAttribute('aria-hidden', 'true');
+
+	// 空心内刻度准星（外圆齐平 + 四向内指短刻度，无中心点，线宽与 Zotero 工具栏原生图标一致）
+	const ring = createSvgEl('circle');
+	ring.setAttribute('cx', '10');
+	ring.setAttribute('cy', '10');
+	ring.setAttribute('r', '7');
+	ring.setAttribute('stroke', 'currentColor');
+	ring.setAttribute('stroke-width', '1.35');
+	svg.appendChild(ring);
+
+	const ticks = createSvgEl('path');
+	ticks.setAttribute('d', 'M10 3V6M10 14V17M3 10H6M14 10H17');
+	ticks.setAttribute('stroke', 'currentColor');
+	ticks.setAttribute('stroke-width', '1.35');
+	ticks.setAttribute('stroke-linecap', 'round');
+	svg.appendChild(ticks);
+
+	return svg;
+};
+
 ZCB.createHistoryNav = function (win, suffix = '') {
 	const doc = win.document;
 	const createHtmlEl = (tag) => (doc.createElementNS ? doc.createElementNS(ZCB.HTML_NS, tag) : doc.createElement(tag));
@@ -1953,13 +2002,13 @@ ZCB.createHistoryNav = function (win, suffix = '') {
 	container.id = 'zcb-history-nav' + suffix;
 	container.className = 'zcb-history-nav';
 	container.setAttribute('role', 'group');
-	container.setAttribute('aria-label', '视图浏览历史');
+	container.setAttribute('aria-label', '视图浏览历史与定位');
 
 	const sep = createHtmlEl('div');
 	sep.className = 'zcb-nav-sep';
 	sep.setAttribute('aria-hidden', 'true');
 
-	const makeBtn = (id, dir, label) => {
+	const makeBtn = (id, dir, label, icon) => {
 		const btn = createHtmlEl('button');
 		btn.id = id + suffix;
 		btn.type = 'button';
@@ -1973,18 +2022,20 @@ ZCB.createHistoryNav = function (win, suffix = '') {
 		btn.addEventListener('mousedown', (event) => {
 			event.preventDefault();
 		});
-		btn.appendChild(ZCB.createNavIcon(doc));
+		btn.appendChild(icon);
 		return btn;
 	};
 
-	const backBtn = makeBtn('zcb-btn-back', 'back', '后退');
-	const forwardBtn = makeBtn('zcb-btn-forward', 'forward', '前进');
+	const backBtn = makeBtn('zcb-btn-back', 'back', '后退', ZCB.createNavIcon(doc));
+	const forwardBtn = makeBtn('zcb-btn-forward', 'forward', '前进', ZCB.createNavIcon(doc));
+	const locateBtn = makeBtn('zcb-btn-locate', 'locate', '定位当前分类', ZCB.createLocateIcon(doc));
 
 	container.appendChild(sep);
 	container.appendChild(backBtn);
 	container.appendChild(forwardBtn);
+	container.appendChild(locateBtn);
 
-	return { container, sep, backBtn, forwardBtn };
+	return { container, sep, backBtn, forwardBtn, locateBtn };
 };
 
 ZCB.updateHistoryButtons = function (win, state) {
@@ -1995,22 +2046,27 @@ ZCB.updateHistoryButtons = function (win, state) {
 	}
 	const canBack = history.canGoBack();
 	const canForward = history.canGoForward();
+	const currentEntry = history.current();
 	const backDisabled = !canBack;
 	const fwdDisabled = !canForward;
+	const locateDisabled = !currentEntry;
 	const backTitle = canBack ? ZCB.formatHistoryTooltip('后退', history.peek(-1)) : '后退';
 	const fwdTitle = canForward ? ZCB.formatHistoryTooltip('前进', history.peek(1)) : '前进';
+	const locateTitle = currentEntry ? ZCB.formatLocateTooltip(currentEntry) : '定位当前分类';
 
 	const prev = state.lastBtnState;
 	if (
 		prev &&
 		prev.backDisabled === backDisabled &&
 		prev.fwdDisabled === fwdDisabled &&
+		prev.locateDisabled === locateDisabled &&
 		prev.backTitle === backTitle &&
-		prev.fwdTitle === fwdTitle
+		prev.fwdTitle === fwdTitle &&
+		prev.locateTitle === locateTitle
 	) {
 		return;
 	}
-	state.lastBtnState = { backDisabled, fwdDisabled, backTitle, fwdTitle };
+	state.lastBtnState = { backDisabled, fwdDisabled, locateDisabled, backTitle, fwdTitle, locateTitle };
 
 	if (!prev || prev.backDisabled !== backDisabled) {
 		navUI.backBtn.disabled = backDisabled;
@@ -2018,11 +2074,187 @@ ZCB.updateHistoryButtons = function (win, state) {
 	if (!prev || prev.fwdDisabled !== fwdDisabled) {
 		navUI.forwardBtn.disabled = fwdDisabled;
 	}
+	if (navUI.locateBtn && (!prev || prev.locateDisabled !== locateDisabled)) {
+		navUI.locateBtn.disabled = locateDisabled;
+	}
 	if (!prev || prev.backTitle !== backTitle) {
 		navUI.backBtn.title = backTitle;
 	}
 	if (!prev || prev.fwdTitle !== fwdTitle) {
 		navUI.forwardBtn.title = fwdTitle;
+	}
+	if (navUI.locateBtn && (!prev || prev.locateTitle !== locateTitle)) {
+		navUI.locateBtn.title = locateTitle;
+	}
+};
+
+/**
+ * 判断 ancestorViewID（父分类或所属文库）是否为 collectionViewID 的上层节点。
+ */
+ZCB.isAncestorView = function (ancestorViewID, collectionViewID) {
+	if (!ancestorViewID || !collectionViewID || collectionViewID[0] !== 'C') {
+		return false;
+	}
+	try {
+		const col = Zotero.Collections.get(Number(collectionViewID.slice(1)));
+		if (!col) {
+			return false;
+		}
+		if (ancestorViewID[0] === 'L') {
+			return Number(ancestorViewID.slice(1)) === col.libraryID;
+		}
+		if (ancestorViewID[0] === 'C') {
+			const ancestorID = Number(ancestorViewID.slice(1));
+			const chain = ZCB.ancestorChain(col);
+			return chain.some((c, idx) => idx < chain.length - 1 && c.id === ancestorID);
+		}
+	}
+	catch (e) {
+		return false;
+	}
+	return false;
+};
+
+/**
+ * 将左侧收藏夹树滚动到指定行，并尽量把该行放在可视区域正中间。
+ */
+ZCB.scrollCollectionRowToCenter = function (collectionsView, rowIndex, treeEl = null) {
+	if (typeof rowIndex !== 'number' || !Number.isFinite(rowIndex) || rowIndex < 0) {
+		return false;
+	}
+	const jsWin = collectionsView?.tree?._jsWindow;
+	if (
+		jsWin &&
+		typeof jsWin._getItemPosition === 'function' &&
+		typeof jsWin.getWindowHeight === 'function' &&
+		typeof jsWin.scrollTo === 'function'
+	) {
+		const winHeight = jsWin.getWindowHeight();
+		if (winHeight > 0) {
+			const startPos = jsWin._getItemPosition(rowIndex);
+			const endPos = jsWin._getItemPosition(rowIndex + 1);
+			const rowHeight = Math.max(0, endPos - startPos) || jsWin.itemHeight || collectionsView.tree?._rowHeight || 22;
+			const targetOffset = Math.round(startPos - (winHeight - rowHeight) / 2);
+			jsWin.scrollTo(targetOffset);
+			return true;
+		}
+	}
+
+	// 回退路径：无法读取内部虚拟列表几何信息时，先确保行进入视口，再尝试居中对齐
+	if (typeof collectionsView?.ensureRowIsVisible === 'function') {
+		collectionsView.ensureRowIsVisible(rowIndex);
+	}
+	else if (typeof collectionsView?.tree?.scrollToRow === 'function') {
+		collectionsView.tree.scrollToRow(rowIndex);
+	}
+	const rowEl = jsWin?.getElementByIndex?.(rowIndex)
+		|| treeEl?.querySelector?.(`[id$="-row-${rowIndex}"]`)
+		|| null;
+	if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+		rowEl.scrollIntoView({ block: 'center' });
+	}
+	return true;
+};
+
+/**
+ * 展开指定视图节点（若其祖先目录被折叠），返回其在收藏夹树中的行号。
+ */
+ZCB.ensureViewExpanded = async function (collectionsView, viewID) {
+	if (!collectionsView || !viewID) {
+		return -1;
+	}
+	let rowIndex = typeof collectionsView.getRowIndexByID === 'function'
+		? collectionsView.getRowIndexByID(viewID)
+		: false;
+	if (typeof rowIndex === 'number' && rowIndex >= 0) {
+		return rowIndex;
+	}
+	if (typeof collectionsView._expandToID === 'function') {
+		rowIndex = await collectionsView._expandToID(viewID);
+		if (typeof rowIndex === 'number' && rowIndex >= 0) {
+			return rowIndex;
+		}
+	}
+	if (viewID[0] === 'C' && typeof collectionsView.expandToCollection === 'function') {
+		await collectionsView.expandToCollection(Number(viewID.slice(1)));
+		rowIndex = typeof collectionsView.getRowIndexByID === 'function'
+			? collectionsView.getRowIndexByID(viewID)
+			: false;
+		if (typeof rowIndex === 'number' && rowIndex >= 0) {
+			return rowIndex;
+		}
+	}
+	return -1;
+};
+
+/**
+ * 定位当前打开的分类/节点：
+ * - 若父级目录被折叠导致选中行被 Zotero 临时收拢到父级，自动展开并静默还原树高亮；
+ * - 将对应行滚动到左侧收藏夹栏可视区域正中间；
+ * - 不重加载中间条目列表、不污染浏览历史、不抢夺焦点。
+ */
+ZCB.locateCurrentCollection = async function (win, state) {
+	const libraryView = state?.libraryView || null;
+	const ctx = ZCB.viewContext(win, libraryView);
+	const collectionsView = state?.view || ctx?.collectionsView;
+	if (!collectionsView) {
+		return false;
+	}
+	try {
+		const currentSnap = ZCB.captureSnapshot(win, { includeLabel: false, libraryView });
+		const selectedViewID = currentSnap?.viewID || null;
+		const openedViewID = state?.history?.current?.()?.viewID || null;
+
+		let targetViewID = selectedViewID || openedViewID;
+		let restoreSelectionSilently = false;
+
+		// 若当前打开的子分类因用户手动折叠父分类而被隐藏，则优先展开并定位回该子分类
+		if (
+			openedViewID &&
+			openedViewID !== selectedViewID &&
+			ZCB.isAncestorView(selectedViewID, openedViewID)
+		) {
+			const openedRow = typeof collectionsView.getRowIndexByID === 'function'
+				? collectionsView.getRowIndexByID(openedViewID)
+				: false;
+			if (!(typeof openedRow === 'number' && openedRow >= 0)) {
+				targetViewID = openedViewID;
+				restoreSelectionSilently = true;
+			}
+		}
+
+		let rowIndex = targetViewID
+			? await ZCB.ensureViewExpanded(collectionsView, targetViewID)
+			: -1;
+
+		if (rowIndex < 0) {
+			const focused = collectionsView.selection?.focused;
+			if (typeof focused === 'number' && focused >= 0) {
+				rowIndex = focused;
+			}
+		}
+		if (rowIndex < 0) {
+			return false;
+		}
+
+		// 仅在「折叠父目录后展开还原」分支下静默恢复树选中底色，避免触发 onSelect 或重刷条目列表
+		if (restoreSelectionSilently && collectionsView.selection && typeof collectionsView.selection.select === 'function') {
+			const prevSuppressed = collectionsView.selection.selectEventsSuppressed;
+			collectionsView.selection.selectEventsSuppressed = true;
+			try {
+				collectionsView.selection.select(rowIndex);
+			}
+			finally {
+				collectionsView.selection.selectEventsSuppressed = prevSuppressed;
+			}
+			collectionsView.tree?.invalidate?.();
+		}
+
+		return ZCB.scrollCollectionRowToCenter(collectionsView, rowIndex, state?.tree);
+	}
+	catch (e) {
+		Zotero.logError(e);
+		return false;
 	}
 };
 
